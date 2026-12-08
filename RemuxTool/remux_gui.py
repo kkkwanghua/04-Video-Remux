@@ -54,7 +54,7 @@ CONTAINERS = {
 }
 
 # 版本号（与 .app 的 Info.plist 保持一致）
-APP_VERSION = "1.2.9"
+APP_VERSION = "1.2.10"
 APP_NAME = "视频批量重封装工具"
 
 # 无窗口模式启动 ffmpeg（Windows 下隐藏控制台）
@@ -312,8 +312,9 @@ class RemuxApp:
         self.root = root
         self.ffmpeg = ffmpeg_path
         self.scan_results = []   # list of dict
-        # 格式筛选：ext(小写) -> BooleanVar；None 表示尚未按格式过滤（默认全选）
+        # 勾选控制：ext(小写) -> BooleanVar / 按钮；按钮只做批量勾选，最终状态以每行为准
         self.ext_vars = {}
+        self.ext_buttons = {}
         self.running = False
         self.scanning = False
         self.cancel_flag = threading.Event()
@@ -407,7 +408,7 @@ class RemuxApp:
 
         hint = ttk.Label(
             path_frame,
-            text="提示：可拖入文件夹；选择目标文件夹后默认写入其下 output 子目录",
+            text="提示：可拖入文件夹；选择源文件夹后默认在其下建立 remuxed 作为目标",
             foreground="#888",
         )
         hint.grid(row=2, column=1, sticky="w", padx=4, pady=(2, 4))
@@ -459,23 +460,21 @@ class RemuxApp:
         list_frame = ttk.LabelFrame(self.root, text="③ 待转换文件")
         list_frame.pack(fill="both", expand=True, padx=8, pady=5)
 
-        # 格式筛选栏（扫描完成后按实际扩展名动态生成）
+        # 勾选栏：上方按格式批量勾选，列表里点击任意行逐行调整。
         filter_frame = ttk.Frame(list_frame)
         filter_frame.pack(fill="x", padx=4, pady=(4, 2))
-        ttk.Label(filter_frame, text="格式筛选：").pack(side="left")
+        ttk.Label(filter_frame, text="按格式勾选：").pack(side="left")
         self.filter_box = ttk.Frame(filter_frame)
         self.filter_box.pack(side="left", fill="x", expand=True)
-        ttk.Button(filter_frame, text="格式全选", width=8,
-                   command=lambda: self._set_all_filter(True)).pack(side="left", padx=2)
-        ttk.Button(filter_frame, text="格式全不选", width=10,
-                   command=lambda: self._set_all_filter(False)).pack(side="left", padx=2)
-        ttk.Button(filter_frame, text="行全选", width=7,
-                   command=lambda: self._set_all_rows(True)).pack(side="left", padx=2)
-        ttk.Button(filter_frame, text="行全不选", width=9,
-                   command=lambda: self._set_all_rows(False)).pack(side="left", padx=2)
+        self.select_all_btn = ttk.Button(
+            filter_frame, text="全选", width=8, command=self._toggle_select_all
+        )
+        self.select_all_btn.pack(side="left", padx=2)
         self.filter_count_var = tk.StringVar(value="")
         ttk.Label(filter_frame, textvariable=self.filter_count_var,
-                  foreground="#555", width=20).pack(side="left", padx=(8, 2))
+                  foreground="#555", width=16).pack(side="left", padx=(8, 2))
+        ttk.Label(filter_frame, text="点击列表任意行可勾选/取消",
+                  foreground="#888").pack(side="left", padx=(6, 2))
 
         cols = ("sel", "file", "codec", "resolution", "duration", "size", "status")
         self.tree = ttk.Treeview(list_frame, columns=cols, show="headings", height=10)
@@ -489,7 +488,7 @@ class RemuxApp:
             self.tree.column(c, width=headings[c][1], anchor="w",
                              stretch=(c in ("file",)))
         self.tree.column("sel", anchor="center", stretch=False)
-        # 单击"选"列切换勾选；用 Button-1 可在原生选中处理前拦截该列。
+        # 点击任意行切换勾选，避免用户只能点到很窄的“选”列。
         self.tree.bind("<Button-1>", self._on_tree_click)
         self.tree.bind("<space>", self._on_tree_space)
         vs = ttk.Scrollbar(list_frame, orient="vertical", command=self.tree.yview)
@@ -516,28 +515,28 @@ class RemuxApp:
         self.hint_var.set(f"输出：*{ext}")
 
     @staticmethod
-    def _default_output_dir(base):
-        """选择一个目标根目录后，默认写入其下 output 子目录。"""
-        base = os.path.expanduser((base or "").strip())
-        if not base:
-            return base
-        base = os.path.normpath(base)
-        if os.path.basename(base).lower() == "output":
-            return base
-        return os.path.join(base, "output")
+    def _default_target_for_source(src):
+        """选择源文件夹后，默认在源文件夹自身下建立 remuxed。"""
+        src = os.path.expanduser((src or "").strip())
+        if not src:
+            return src
+        src = os.path.normpath(src)
+        if os.path.basename(src).lower() == "remuxed":
+            return src
+        return os.path.join(src, "remuxed")
 
     def _pick_src(self):
         d = filedialog.askdirectory(title="选择源文件夹")
         if d:
             self.src_var.set(d)
             if not self.dst_var.get():
-                parent = os.path.dirname(os.path.abspath(d.rstrip("/\\")))
-                self.dst_var.set(self._default_output_dir(os.path.join(parent, "remuxed")))
+                self.dst_var.set(self._default_target_for_source(d))
 
     def _pick_dst(self):
         d = filedialog.askdirectory(title="选择目标文件夹")
         if d:
-            self.dst_var.set(self._default_output_dir(d))
+            # 用户明确选择的目标路径原样使用，不再追加 output。
+            self.dst_var.set(d)
 
     def _normalize_dropped(self, path):
         """拖入项若是文件则取其所在目录；规范化路径。"""
@@ -564,8 +563,7 @@ class RemuxApp:
                 try:
                     p = self._normalize_dropped(path)
                     if role == "target":
-                        # 拖入目标根目录时，实际输出默认放到其下 output。
-                        p = self._default_output_dir(p)
+                        # 用户明确拖入的目标路径原样使用，不再追加 output。
                         self.msg_queue.put(("setvar", var, p))
                     else:
                         # 源目录拖入后若目标为空，由主线程补默认输出路径；
@@ -614,12 +612,11 @@ class RemuxApp:
                     # 主线程安全更新路径栏（来自原生拖放回调）
                     item[1].set(item[2])
                 elif kind == "srcdrop":
-                    # 源目录拖入：主线程更新源路径；目标为空时补默认 output 目录。
+                    # 源目录拖入：主线程更新源路径；目标为空时默认源目录下 remuxed。
                     src_path = item[1]
                     self.src_var.set(src_path)
                     if not self.dst_var.get().strip():
-                        parent = os.path.dirname(os.path.abspath(src_path.rstrip("/\\")))
-                        self.dst_var.set(self._default_output_dir(os.path.join(parent, "remuxed")))
+                        self.dst_var.set(self._default_target_for_source(src_path))
                 elif kind == "focus":
                     # 主线程安全聚焦输入框（来自原生 mouseDown 回调）
                     item[1].focus_set()
@@ -768,92 +765,106 @@ class RemuxApp:
         h, m, s = sec // 3600, (sec % 3600) // 60, sec % 60
         return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
-    # ------------------------- 格式筛选 -------------------------
+    # ------------------------- 勾选控制 -------------------------
     def _build_ext_filter(self):
-        """扫描完成后，按实际扫到的扩展名生成筛选复选框（默认全选）。"""
+        """扫描完成后按实际扩展名生成批量勾选按钮（默认全部选中）。"""
         for w in self.filter_box.winfo_children():
             w.destroy()
         self.ext_vars = {}
+        self.ext_buttons = {}
         exts = sorted({info["ext"] for info in self.scan_results if info.get("ext")})
         if not exts:
             self.filter_count_var.set("")
+            self.select_all_btn.configure(text="全选")
             return
         for ext in exts:
             var = tk.BooleanVar(value=True)
             self.ext_vars[ext] = var
-            ttk.Checkbutton(
+            btn = ttk.Checkbutton(
                 self.filter_box, text=ext.lstrip(".").upper(), variable=var,
-                command=self._apply_filter,
-            ).pack(side="left", padx=(0, 8))
-        self._apply_filter()
+                command=lambda e=ext: self._on_format_toggle(e),
+            )
+            btn.pack(side="left", padx=(0, 8))
+            self.ext_buttons[ext] = btn
+        self._refresh_rows()
+
+    def _on_format_toggle(self, ext):
+        """按格式批量勾选/取消；这只是批量操作，最终仍以每行为准。"""
+        var = self.ext_vars.get(ext)
+        if var is None:
+            return
+        checked = bool(var.get())
+        for info in self.scan_results:
+            if info.get("ext") == ext:
+                info["row_enabled"] = checked
+        self._refresh_rows()
 
     def _refresh_rows(self):
-        """把每行的 enabled 结果同步到 '选' 列与状态列。"""
+        """把每行的勾选状态同步到显示，并刷新格式按钮和计数。"""
         for info in self.scan_results:
+            enabled = bool(info.get("row_enabled", True))
+            info["enabled"] = enabled
             iid = info.get("iid")
             if iid and self.tree.exists(iid):
                 vals = list(self.tree.item(iid, "values"))
-                vals[0] = "☑" if info.get("enabled", True) else "☐"
-                # 只改尚未开始转换的行的状态文字，不覆盖已转换结果
+                vals[0] = "☑" if enabled else "☐"
+                # 只改尚未开始转换的行，不覆盖已转换结果
                 if vals[6] in ("待转换", "已排除"):
-                    vals[6] = "待转换" if info.get("enabled", True) else "已排除"
+                    vals[6] = "待转换" if enabled else "已排除"
                 self.tree.item(iid, values=vals)
+
+        for ext, var in self.ext_vars.items():
+            rows = [i for i in self.scan_results if i.get("ext") == ext]
+            if not rows:
+                continue
+            selected = sum(1 for i in rows if i.get("row_enabled", True))
+            var.set(selected > 0)
+            btn = self.ext_buttons.get(ext)
+            if btn is not None:
+                btn.configure(text=f"{ext.lstrip('.').upper()} ({selected}/{len(rows)})")
+
         self._update_filter_count()
 
-    def _apply_filter(self):
-        """最终 enabled = 格式勾选 AND 逐行勾选，两者互不覆盖。"""
-        for info in self.scan_results:
-            var = self.ext_vars.get(info.get("ext", ""))
-            ext_ok = bool(var.get()) if var is not None else True
-            info["enabled"] = ext_ok and info.get("row_enabled", True)
-        self._refresh_rows()
-
     def _update_filter_count(self):
-        enabled = sum(1 for info in self.scan_results if info.get("enabled", True))
+        enabled = sum(1 for info in self.scan_results if info.get("row_enabled", True))
         total = len(self.scan_results)
-        self.filter_count_var.set(f"选中 {enabled}/{total} 个")
+        self.filter_count_var.set(f"已选 {enabled}/{total}")
+        if hasattr(self, "select_all_btn"):
+            self.select_all_btn.configure(text="全不选" if total and enabled == total else "全选")
 
     def _set_all_filter(self, value):
-        for var in self.ext_vars.values():
-            var.set(value)
-        self._apply_filter()
-
-    def _set_all_rows(self, value):
-        """批量设置逐行勾选，不覆盖格式筛选。"""
+        """全选/全不选：直接设置每一行的勾选状态。"""
         for info in self.scan_results:
             info["row_enabled"] = bool(value)
-        self._apply_filter()
+        self._refresh_rows()
+
+    def _set_all_rows(self, value):
+        """兼容旧调用名。"""
+        self._set_all_filter(value)
+
+    def _toggle_select_all(self):
+        total = len(self.scan_results)
+        enabled = sum(1 for info in self.scan_results if info.get("row_enabled", True))
+        self._set_all_filter(enabled != total)
 
     def _toggle_row(self, iid):
-        """切换单个文件的逐行勾选；返回是否找到该行。"""
+        """切换单个文件的勾选；返回是否找到该行。"""
         for info in self.scan_results:
             if info.get("iid") == iid:
                 info["row_enabled"] = not info.get("row_enabled", True)
-                self._apply_filter()
+                self._refresh_rows()
                 return True
         return False
 
     def _on_tree_click(self, event):
-        """单击 '选' 列切换单个文件的勾选。"""
+        """点击列表任意一行即可勾选/取消。"""
         if self.running or self.scanning:
             return
         if self.tree.identify_region(event.x, event.y) != "cell":
             return
-
         iid = self.tree.identify_row(event.y)
         if not iid:
             return
-
-        # 优先用 bbox 定位 sel 列，避免不同 Tk 版本 identify_column 编号差异。
-        in_sel = False
-        bbox = self.tree.bbox(iid, "sel")
-        if bbox:
-            x0, _y0, w, _h = bbox
-            in_sel = x0 <= event.x <= x0 + w
-        col = self.tree.identify_column(event.x)
-        if not in_sel and col not in ("#0", "#1"):
-            return
-
         if self._toggle_row(iid):
             return "break"
 
