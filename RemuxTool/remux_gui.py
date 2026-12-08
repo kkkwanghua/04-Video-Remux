@@ -54,7 +54,7 @@ CONTAINERS = {
 }
 
 # 版本号（与 .app 的 Info.plist 保持一致）
-APP_VERSION = "1.2.8"
+APP_VERSION = "1.2.9"
 APP_NAME = "视频批量重封装工具"
 
 # 无窗口模式启动 ffmpeg（Windows 下隐藏控制台）
@@ -272,7 +272,7 @@ def probe_streams(ffmpeg, path):
     }
 
 
-def build_remux_cmd(ffmpeg, src, dst, container, fix_hev1, is_hev1=False):
+def build_remux_cmd(ffmpeg, src, dst, container, fix_hev1, is_hevc=False):
     """
     构造无损重封装命令。
     -map 0:v:0 -map 0:a? 只取第一条视频轨 + 所有音轨，
@@ -296,9 +296,12 @@ def build_remux_cmd(ffmpeg, src, dst, container, fix_hev1, is_hev1=False):
     # MKV 不改，避免多个同类型 default 轨影响播放器的自动选轨逻辑。
     if muxer in ("mov", "mp4"):
         cmd += ["-disposition:a", "1"]
-    # 仅当源视频是 HEVC 且带 hev1 标签时才修正为 hvc1。
-    # 绝不能对 ProRes/DNxHD/H.264 等编码强制打 hvc1，否则文件损坏。
-    if fix_hev1 and is_hev1 and muxer in ("mov", "mp4"):
+    # MOV/MP4 中 HEVC 统一写成 hvc1，解决 macOS Finder 空格无法预览的问题。
+    # 触发条件必须是「源视频编码是 HEVC」，不能只依赖源是否带 hev1 标签：
+    # Matroska/MKV 中的 HEVC 常见为 Video: hevc (Main)，没有 fourcc 标签，
+    # 但输出 MOV 时 ffmpeg 默认仍会写成 hev1。
+    # hvc1/hev1 是同一份 HEVC 码流的无损封装差异；ProRes/DNxHD/H.264 等由 is_hevc 排除。
+    if fix_hev1 and is_hevc and muxer in ("mov", "mp4"):
         cmd += ["-tag:v", "hvc1"]
     cmd.append(dst)
     return cmd
@@ -402,7 +405,11 @@ class RemuxApp:
         self.dst_entry.grid(row=1, column=1, sticky="ew", padx=4)
         ttk.Button(path_frame, text="浏览…", command=self._pick_dst).grid(row=1, column=2, padx=6)
 
-        hint = ttk.Label(path_frame, text="提示：可直接把文件夹拖入上方路径栏", foreground="#888")
+        hint = ttk.Label(
+            path_frame,
+            text="提示：可拖入文件夹；选择目标文件夹后默认写入其下 output 子目录",
+            foreground="#888",
+        )
         hint.grid(row=2, column=1, sticky="w", padx=4, pady=(2, 4))
 
         path_frame.columnconfigure(1, weight=1)
@@ -458,10 +465,14 @@ class RemuxApp:
         ttk.Label(filter_frame, text="格式筛选：").pack(side="left")
         self.filter_box = ttk.Frame(filter_frame)
         self.filter_box.pack(side="left", fill="x", expand=True)
-        ttk.Button(filter_frame, text="全选", width=6,
+        ttk.Button(filter_frame, text="格式全选", width=8,
                    command=lambda: self._set_all_filter(True)).pack(side="left", padx=2)
-        ttk.Button(filter_frame, text="全不选", width=8,
+        ttk.Button(filter_frame, text="格式全不选", width=10,
                    command=lambda: self._set_all_filter(False)).pack(side="left", padx=2)
+        ttk.Button(filter_frame, text="行全选", width=7,
+                   command=lambda: self._set_all_rows(True)).pack(side="left", padx=2)
+        ttk.Button(filter_frame, text="行全不选", width=9,
+                   command=lambda: self._set_all_rows(False)).pack(side="left", padx=2)
         self.filter_count_var = tk.StringVar(value="")
         ttk.Label(filter_frame, textvariable=self.filter_count_var,
                   foreground="#555", width=20).pack(side="left", padx=(8, 2))
@@ -478,8 +489,9 @@ class RemuxApp:
             self.tree.column(c, width=headings[c][1], anchor="w",
                              stretch=(c in ("file",)))
         self.tree.column("sel", anchor="center", stretch=False)
-        # 单击"选"列切换勾选；单击用 <ButtonRelease-1> 避免与默认选中冲突
-        self.tree.bind("<ButtonRelease-1>", self._on_tree_click)
+        # 单击"选"列切换勾选；用 Button-1 可在原生选中处理前拦截该列。
+        self.tree.bind("<Button-1>", self._on_tree_click)
+        self.tree.bind("<space>", self._on_tree_space)
         vs = ttk.Scrollbar(list_frame, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=vs.set)
         self.tree.pack(side="left", fill="both", expand=True, padx=(4, 0), pady=4)
@@ -503,17 +515,29 @@ class RemuxApp:
         ext = CONTAINERS[self.container_var.get()]["ext"]
         self.hint_var.set(f"输出：*{ext}")
 
+    @staticmethod
+    def _default_output_dir(base):
+        """选择一个目标根目录后，默认写入其下 output 子目录。"""
+        base = os.path.expanduser((base or "").strip())
+        if not base:
+            return base
+        base = os.path.normpath(base)
+        if os.path.basename(base).lower() == "output":
+            return base
+        return os.path.join(base, "output")
+
     def _pick_src(self):
         d = filedialog.askdirectory(title="选择源文件夹")
         if d:
             self.src_var.set(d)
             if not self.dst_var.get():
-                self.dst_var.set(os.path.join(os.path.dirname(d.rstrip("/\\")), "remuxed"))
+                parent = os.path.dirname(os.path.abspath(d.rstrip("/\\")))
+                self.dst_var.set(self._default_output_dir(os.path.join(parent, "remuxed")))
 
     def _pick_dst(self):
         d = filedialog.askdirectory(title="选择目标文件夹")
         if d:
-            self.dst_var.set(d)
+            self.dst_var.set(self._default_output_dir(d))
 
     def _normalize_dropped(self, path):
         """拖入项若是文件则取其所在目录；规范化路径。"""
@@ -530,7 +554,7 @@ class RemuxApp:
             self._log(f"（拖放不可用：{e}）")
             return
 
-        def make_drop(var):
+        def make_drop(var, role):
             def cb(path):
                 # 该回调在 AppKit/ctypes 的【临时 tstate】里执行。绝对不能在这里
                 # 调用 root.after()/任何 Tk() 方法——Tk 命令会绑定临时 tstate，
@@ -539,7 +563,14 @@ class RemuxApp:
                 # 只做纯数据计算并入队，UI 更新交给主线程 _poll_queue。
                 try:
                     p = self._normalize_dropped(path)
-                    self.msg_queue.put(("setvar", var, p))
+                    if role == "target":
+                        # 拖入目标根目录时，实际输出默认放到其下 output。
+                        p = self._default_output_dir(p)
+                        self.msg_queue.put(("setvar", var, p))
+                    else:
+                        # 源目录拖入后若目标为空，由主线程补默认输出路径；
+                        # 原生回调里不能读取 Tk Variable。
+                        self.msg_queue.put(("srcdrop", p))
                 except Exception:
                     pass
             return cb
@@ -549,10 +580,10 @@ class RemuxApp:
             return lambda: self.msg_queue.put(("focus", entry))
 
         ok1 = drop_target.enable_drop(
-            self.root, self.src_entry, make_drop(self.src_var), make_click(self.src_entry)
+            self.root, self.src_entry, make_drop(self.src_var, "source"), make_click(self.src_entry)
         )
         ok2 = drop_target.enable_drop(
-            self.root, self.dst_entry, make_drop(self.dst_var), make_click(self.dst_entry)
+            self.root, self.dst_entry, make_drop(self.dst_var, "target"), make_click(self.dst_entry)
         )
         if ok1 and ok2:
             self._log("拖放已启用：可把文件夹直接拖入路径栏。")
@@ -582,6 +613,13 @@ class RemuxApp:
                 elif kind == "setvar":
                     # 主线程安全更新路径栏（来自原生拖放回调）
                     item[1].set(item[2])
+                elif kind == "srcdrop":
+                    # 源目录拖入：主线程更新源路径；目标为空时补默认 output 目录。
+                    src_path = item[1]
+                    self.src_var.set(src_path)
+                    if not self.dst_var.get().strip():
+                        parent = os.path.dirname(os.path.abspath(src_path.rstrip("/\\")))
+                        self.dst_var.set(self._default_output_dir(os.path.join(parent, "remuxed")))
                 elif kind == "focus":
                     # 主线程安全聚焦输入框（来自原生 mouseDown 回调）
                     item[1].focus_set()
@@ -707,8 +745,10 @@ class RemuxApp:
     def _append_scan_row(self, info):
         """在主线程把单条扫描结果插入列表。"""
         codec = (info["video_codec"] or "?").upper()
-        if info["is_hev1"]:
-            codec += " (hev1→hvc1)"
+        if info.get("is_hevc", False):
+            # hvc1 修复现在覆盖所有 HEVC 源（包括无 fourcc 标签的 Matroska/MKV）。
+            # 列表只标 HEVC，避免用户关闭“修复 HEVC 标签”后显示与实际不符。
+            codec += " (HEVC)"
         dur = self._fmt_duration(info["duration"])
         res = f"{info['width']}x{info['height']}" if info["width"] else "-"
         iid = self.tree.insert("", "end", values=(
@@ -778,25 +818,55 @@ class RemuxApp:
             var.set(value)
         self._apply_filter()
 
+    def _set_all_rows(self, value):
+        """批量设置逐行勾选，不覆盖格式筛选。"""
+        for info in self.scan_results:
+            info["row_enabled"] = bool(value)
+        self._apply_filter()
+
+    def _toggle_row(self, iid):
+        """切换单个文件的逐行勾选；返回是否找到该行。"""
+        for info in self.scan_results:
+            if info.get("iid") == iid:
+                info["row_enabled"] = not info.get("row_enabled", True)
+                self._apply_filter()
+                return True
+        return False
+
     def _on_tree_click(self, event):
-        """单击 '选' 列（第 0 列）切换单个文件的勾选。"""
+        """单击 '选' 列切换单个文件的勾选。"""
         if self.running or self.scanning:
             return
-        region = self.tree.identify_region(event.x, event.y)
-        if region != "cell":
+        if self.tree.identify_region(event.x, event.y) != "cell":
             return
-        col = self.tree.identify_column(event.x)
-        if col != "#1":  # 第一列 = sel
-            return
+
         iid = self.tree.identify_row(event.y)
         if not iid:
             return
-        for info in self.scan_results:
-            if info.get("iid") == iid:
-                # 逐行勾选与格式勾选是两道独立的开关，不能互相覆盖
-                info["row_enabled"] = not info.get("row_enabled", True)
-                self._apply_filter()
-                break
+
+        # 优先用 bbox 定位 sel 列，避免不同 Tk 版本 identify_column 编号差异。
+        in_sel = False
+        bbox = self.tree.bbox(iid, "sel")
+        if bbox:
+            x0, _y0, w, _h = bbox
+            in_sel = x0 <= event.x <= x0 + w
+        col = self.tree.identify_column(event.x)
+        if not in_sel and col not in ("#0", "#1"):
+            return
+
+        if self._toggle_row(iid):
+            return "break"
+
+    def _on_tree_space(self, event):
+        """空格键切换当前焦点行的勾选。"""
+        if self.running or self.scanning:
+            return
+        iid = self.tree.focus()
+        if not iid:
+            selected = self.tree.selection()
+            iid = selected[0] if selected else None
+        if iid and self._toggle_row(iid):
+            return "break"
 
     # ------------------------- 转换 -------------------------
     def _start(self):
@@ -813,6 +883,11 @@ class RemuxApp:
         container = self.container_var.get()
         ext = CONTAINERS[container]["ext"]
         src = self.src_var.get().strip()
+
+        # 所有 Tk 变量必须在主线程读取成普通值，再参与预过滤和后台线程。
+        overwrite_existing = self.overwrite_var.get()
+        skip_existing = self.skip_existing_var.get()
+        fix_hev1 = self.fix_hev1_var.get()
 
         # 计算每个文件的目标路径，预先过滤
         jobs = []
@@ -835,11 +910,30 @@ class RemuxApp:
                 self._log(f"  [跳过] 源与目标相同：{rel}")
                 self._mark(info["iid"], "跳过")
                 continue
-            if self.overwrite_var.get() is False and self.skip_existing_var.get() and os.path.exists(dst_path):
-                skipped_existing += 1
-                self._log(f"  [跳过] 目标已存在：{out_rel}")
-                self._mark(info["iid"], "已存在")
-                continue
+            if not overwrite_existing and skip_existing and os.path.exists(dst_path):
+                # “跳过已存在”不能只判断文件存在。对于 HEVC→MOV/MP4，
+                # 历史版本可能产出无法在 macOS 预览的 hev1 文件；这类文件必须允许重转。
+                needs_retry = False
+                if (
+                    fix_hev1
+                    and container in ("MOV", "MP4")
+                    and info.get("is_hevc", False)
+                ):
+                    v = probe_streams(self.ffmpeg, dst_path)
+                    if (
+                        not v
+                        or not v.get("is_hevc")
+                        or v.get("video_tag") != "hvc1"
+                    ):
+                        needs_retry = True
+
+                if not needs_retry:
+                    skipped_existing += 1
+                    self._log(f"  [跳过] 目标已存在：{out_rel}")
+                    self._mark(info["iid"], "已存在")
+                    continue
+
+                self._log(f"  [重转] 已存在文件 HEVC 标签不合规：{out_rel}")
             jobs.append((info, dst_path, out_rel))
 
         if skipped_filtered:
@@ -857,12 +951,10 @@ class RemuxApp:
         self.prog_label.configure(text="0%")
         self._log(f"开始转换 {len(jobs)} 个文件 → {container} ({ext})")
 
-        # 关键：所有 Tk 变量必须在主线程读取成普通值再传给 worker。
+        # 关键：所有 Tk 变量已在主线程读取成普通值（见上方 overwrite/skip/fix）。
         # tkinter 的 Variable.get() 会进入 Tcl 解释器，而 Tcl/Tk 不是线程安全的：
         # 从子线程调用会导致 native 崩溃(SIGSEGV)，sys.excepthook 根本抓不到。
-        # worker  thread 内不得出现任何 .get()/Tk 方法调用。
-        fix_hev1 = self.fix_hev1_var.get()
-
+        # worker thread 内不得出现任何 .get()/Tk 方法调用。
         t = threading.Thread(
             target=self._worker, args=(jobs, container, fix_hev1), daemon=True
         )
@@ -913,7 +1005,7 @@ class RemuxApp:
 
                     cmd = build_remux_cmd(
                         self.ffmpeg, info["path"], tmp_path, container,
-                        fix_hev1, info.get("is_hev1", False),
+                        fix_hev1, info.get("is_hevc", False),
                     )
                     try:
                         proc = subprocess.run(
@@ -941,8 +1033,8 @@ class RemuxApp:
                         v = probe_streams(self.ffmpeg, tmp_path)
                         if v and (v["video_streams"] > 0 or v["audio_streams"] > 0):
                             if (fix_hev1 and container in ("MOV", "MP4")
-                                    and info["is_hev1"]):
-                                if v.get("video_tag") == "hvc1":
+                                    and info.get("is_hevc", False)):
+                                if v.get("is_hevc") and v.get("video_tag") == "hvc1":
                                     valid = True
                                 else:
                                     self._log(f"  [警告] hvc1 标签校验未通过（实际 {v.get('video_tag')}）")

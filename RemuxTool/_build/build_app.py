@@ -158,9 +158,11 @@ def main():
 
 功能：
   - 批量扫描视频文件，无损重封装到 MOV / MP4 / MKV
+  - 选择目标文件夹后默认写入其下 output 子目录
+  - 扫描后支持格式筛选与逐行勾选
   - 保留子目录层级
   - MXF→MOV 专项优化（跳过时间码/元数据轨）
-  - HEVC 自动修复 hvc1 标签，解决 Mac 空格预览问题
+  - HEVC 统一修复 hvc1 标签，覆盖无 fourcc 标签的 Matroska/MKV 源
   - 临时文件校验 + 原子替换，单文件失败不影响整体
 
 架构：内置 ffmpeg 为 x86_64。M 系列 Mac 需已装 Rosetta 2；
