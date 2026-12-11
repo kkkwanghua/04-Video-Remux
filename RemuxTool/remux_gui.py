@@ -1,335 +1,103 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频批量重封装工具 (Video Batch Remuxer)
-===========================================
+视频批量重封装工具 (Video Batch Remuxer)  v1.3.0
+================================================
 批量扫描文件夹下的视频文件，无损重封装（stream copy，不重新编码）到
 指定的容器格式（MOV / MP4 / MKV），可保留子目录层级。
-
-主要用途：
-  - MXF -> MOV（专业剪辑素材，跳过 MXF 的元数据/时间码数据轨）
-  - HEVC 标签自动修正（hev1 -> hvc1），解决 macOS「快速查看」无法预览
-  - MKV -> MP4 等任意视频容器互转
-
-特性：
-  - 图形界面（tkinter，无需第三方库）
-  - 只拷贝音视频流，画质零损失，速度快
-  - 临时文件 + 验证 + 原子替换，单个失败不影响其他文件
-  - 自动探测 ffmpeg（PATH / WorkBuddy 内置 / 常见安装路径）
-  - 断点友好的线程化处理，UI 不卡顿
 
 用法：
   python3 remux_gui.py
 """
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
-import re
-import subprocess
-import threading
 import queue
-import shutil
+import subprocess
 import sys
-import glob
+import threading
+import time
 import traceback
-import tempfile
-from pathlib import Path
 
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
 
-# ----------------------------- 配置 -----------------------------
-
-# 需要扫描的视频扩展名（小写）
-VIDEO_EXTS = {
-    ".mp4", ".mov", ".mxf", ".mkv", ".avi", ".ts", ".mts", ".m2ts",
-    ".m4v", ".webm", ".flv", ".wmv", ".mpg", ".mpeg", ".vob", ".ogv",
-    ".3gp", ".divx", ".f4v", ".rmvb", ".rm", ".dat", ".dv", ".hevc", ".h264",
-}
-
-# 目标容器 -> (ffmpeg muxer 名, 输出扩展名, 常用视频标签修正)
-CONTAINERS = {
-    "MOV": {"muxer": "mov", "ext": ".mov"},
-    "MP4": {"muxer": "mp4", "ext": ".mp4"},
-    "MKV": {"muxer": "matroska", "ext": ".mkv"},
-}
-
-# 版本号（与 .app 的 Info.plist 保持一致）
-APP_VERSION = "1.2.10"
-APP_NAME = "视频批量重封装工具"
-
-# 无窗口模式启动 ffmpeg（Windows 下隐藏控制台）
-CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-
-# ----------------------------- 崩溃日志 -----------------------------
-# 任何未捕获异常（含子线程）都写到日志文件，避免"无声闪退"无从排查。
-_CRASH_LOG = os.path.join(tempfile.gettempdir(), "remux_crash.log")
-_FAULT_LOG = os.path.join(tempfile.gettempdir(), "remux_fault.log")
+from remux_core import (
+    APP_NAME,
+    APP_VERSION,
+    CONTAINERS,
+    CREATE_NO_WINDOW,
+    VIDEO_EXTS,
+    build_remux_cmd,
+    check_existing_output,
+    collect_video_files,
+    compute_output_plan,
+    default_target_for_source,
+    detect_macho_arches,
+    find_ffmpeg,
+    fmt_duration,
+    get_log_dir,
+    human_size,
+    install_crash_hooks,
+    is_path_under,
+    load_config,
+    log_crash,
+    parse_progress_line,
+    probe_streams,
+    resource_dir,
+    safe_replace_file,
+    save_config,
+)
 
 
-def _enable_faulthandler():
-    """捕获 native 层致命信号(SIGSEGV/SIGABRT等)，把 Python 栈写入独立日志。
-    这类崩溃绕开 sys.excepthook（如 Tcl/Tk 跨线程访问），必须有 faulthandler 才能定位。
-    """
-    try:
-        import faulthandler
-        fh = open(_FAULT_LOG, "a", encoding="utf-8")
-        fh.write("\n===== faulthandler 启动 %s =====\n" % (
-            __import__("datetime").datetime.now().isoformat(timespec="seconds")))
-        fh.flush()
-        faulthandler.enable(file=fh, all_threads=True)
-    except Exception:
-        pass
-
-
-def _crash_writer(tag):
-    def _write(exc_type, exc, tb):
-        try:
-            with open(_CRASH_LOG, "a", encoding="utf-8") as f:
-                f.write("\n===== %s | %s =====\n" % (
-                    tag, __import__("datetime").datetime.now().isoformat(timespec="seconds")))
-                f.write("".join(traceback.format_exception(exc_type, exc, tb)))
-        except Exception:
-            pass
-        # 保留默认行为（打印到 stderr），便于命令行调试
-        try:
-            sys.__excepthook__(exc_type, exc, tb)
-        except Exception:
-            pass
-    return _write
-
-
-def install_crash_hooks():
-    """安装主线程与子线程的未捕获异常钩子 + native 信号栈转储。"""
-    _enable_faulthandler()
-    sys.excepthook = _crash_writer("主线程未捕获异常")
-    try:
-        threading.excepthook = lambda args: _crash_writer("子线程未捕获异常")(
-            args.exc_type, args.exc_value, args.exc_traceback)
-    except Exception:
-        pass
-
-
-def log_crash(msg):
-    """手动记录一条错误到崩溃日志。"""
-    try:
-        with open(_CRASH_LOG, "a", encoding="utf-8") as f:
-            f.write("\n[%s] %s\n" % (
-                __import__("datetime").datetime.now().isoformat(timespec="seconds"), msg))
-    except Exception:
-        pass
-
-
-def resource_dir():
-    """
-    返回资源根目录（内置 ffmpeg 所在层的父目录）。
-    - .app 内运行时由 launcher 设置 REMUX_RESOURCE_DIR 指向 Resources/
-    - 直接运行 py 时回退到脚本所在目录
-    """
-    env = os.environ.get("REMUX_RESOURCE_DIR")
-    if env and os.path.isdir(env):
-        return env
-    return os.path.dirname(os.path.abspath(__file__))
-
-
-def _verify_ffmpeg(path):
-    """实际执行一次 ffmpeg -version，确认候选可用（能跑通才算数）。"""
-    if not path or not os.path.isfile(path) or not os.access(path, os.X_OK):
+def _open_in_file_manager(path):
+    """在系统文件管理器（macOS Finder）中打开目录。"""
+    if not path or not os.path.exists(path):
         return False
     try:
-        proc = subprocess.run(
-            [path, "-version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            creationflags=CREATE_NO_WINDOW, timeout=10,
-        )
-        return proc.returncode == 0 and b"ffmpeg version" in proc.stdout
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        elif sys.platform.startswith("win"):
+            os.startfile(path)  # type: ignore[attr-defined]
+        else:
+            subprocess.Popen(["xdg-open", path])
+        return True
     except Exception:
         return False
-
-
-def find_ffmpeg():
-    """
-    按优先级探测 ffmpeg，并对每个候选做真实执行验证。
-    优先级：
-      1. 工具自身 bin/ 目录（随工具打包，离线可用）—— 核心
-      2. 系统 PATH
-      3. WorkBuddy 内置
-      4. 常见安装路径
-    返回 (path, is_bundled)；找不到返回 (None, False)。
-    """
-    home = os.path.expanduser("~")
-    # 资源根目录（.app 内由 launcher 指定，否则脚本目录）
-    tool_dir = resource_dir()
-
-    candidates = []
-    # 1. 随工具打包的 ffmpeg（最重要：无 ffmpeg / 无网络时靠它）
-    candidates += [
-        os.path.join(tool_dir, "bin", "ffmpeg"),
-        os.path.join(tool_dir, "bin", "ffmpeg.exe"),  # Windows 场景预留
-    ]
-    # 2. PATH
-    p = shutil.which("ffmpeg")
-    if p:
-        candidates.append(p)
-    # 3. WorkBuddy 内置
-    candidates += sorted(glob.glob(
-        os.path.join(home, ".workbuddy", "binaries", "python", "versions", "*", "bin", "ffmpeg")
-    ), reverse=True)
-    # 4. 常见路径
-    candidates += [
-        "/opt/homebrew/bin/ffmpeg",
-        "/usr/local/bin/ffmpeg",
-        os.path.join(home, "bin", "ffmpeg"),
-    ]
-
-    seen = set()
-    for c in candidates:
-        real = os.path.realpath(c) if c else c
-        if not c or c in seen or real in seen:
-            continue
-        seen.add(c); seen.add(real)
-        if _verify_ffmpeg(c):
-            bundled = os.path.normpath(c).startswith(os.path.normpath(tool_dir))
-            return c, bundled
-    return None, False
-
-
-def human_size(n):
-    try:
-        n = float(n)
-    except (TypeError, ValueError):
-        return str(n)
-    for unit in ["B", "KB", "MB", "GB", "TB"]:
-        if n < 1024:
-            return f"{n:.1f} {unit}"
-        n /= 1024
-    return f"{n:.1f} PB"
-
-
-def probe_streams(ffmpeg, path):
-    """
-    用 ffmpeg -i 探测流信息（不解码、只读取头部，速度快）。
-    返回 dict：
-      duration_sec, video_codec, video_tag, width, height,
-      is_hevc, is_hev1, audio_streams, video_streams
-    探测失败返回 None。
-    """
-    cmd = [ffmpeg, "-hide_banner", "-i", path]
-    try:
-        proc = subprocess.run(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            creationflags=CREATE_NO_WINDOW, timeout=60,
-        )
-    except Exception:
-        return None
-    text = proc.stderr.decode("utf-8", "replace") + proc.stdout.decode("utf-8", "replace")
-
-    duration = None
-    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+\.?\d*)", text)
-    if m:
-        h, mi, s = int(m.group(1)), int(m.group(2)), float(m.group(3))
-        duration = h * 3600 + mi * 60 + s
-
-    video_codec = None
-    video_tag = None
-    width = height = None
-    is_hev1 = False
-    video_streams = 0
-    audio_streams = 0
-
-    for line in text.splitlines():
-        if "Stream #" not in line:
-            continue
-        if "Video:" in line:
-            video_streams += 1
-            if video_codec is None:  # 取第一条视频轨作为代表
-                vm = re.search(r"Video:\s*([a-zA-Z0-9_]+)", line)
-                if vm:
-                    video_codec = vm.group(1).lower()
-                tm = re.search(r"\(([a-z0-9]{4})\s*/\s*0x", line)
-                if tm:
-                    video_tag = tm.group(1).lower()
-                dm = re.search(r"(\d{3,5})x(\d{3,5})", line)
-                if dm:
-                    width, height = int(dm.group(1)), int(dm.group(2))
-                if "hev1" in line.lower():
-                    is_hev1 = True
-        elif "Audio:" in line:
-            audio_streams += 1
-
-    if video_streams == 0 and audio_streams == 0:
-        return None
-
-    return {
-        "duration": duration,
-        "video_codec": video_codec,
-        "video_tag": video_tag,
-        "width": width,
-        "height": height,
-        "is_hevc": video_codec in ("hevc", "h265"),
-        "is_hev1": is_hev1,
-        "video_streams": video_streams,
-        "audio_streams": audio_streams,
-    }
-
-
-def build_remux_cmd(ffmpeg, src, dst, container, fix_hev1, is_hevc=False):
-    """
-    构造无损重封装命令。
-    -map 0:v:0 -map 0:a? 只取第一条视频轨 + 所有音轨，
-    避免把 MXF 的元数据/时间码数据轨带进 MOV/MP4 导致失败。
-    不使用 moov 前置(faststart)：它会在写完后把整个文件再读写一遍，
-    在网络存储（NAS/Xsan）上会让耗时成倍增加。本地/网络存储均走同一最快路径。
-    """
-    muxer = CONTAINERS[container]["muxer"]
-    cmd = [
-        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-        "-i", src,
-        "-map", "0:v:0",       # 主视频轨
-        "-map", "0:a?",        # 所有音频轨（不存在则跳过）
-        "-c", "copy",          # 无损：直接拷贝码流
-        "-map_metadata", "0",  # 保留元数据
-        "-f", muxer,           # 显式指定封装格式（不依赖扩展名）
-    ]
-    # MOV/MP4：把全部音轨标为默认/启用。
-    # ffmpeg 默认只给第一条音频写 default=1，Premiere/部分播放器会因此只显示/选中一条音轨；
-    # MXF 原片的多条 mono 音轨在 MOV 中应保持全部可见，所以这里显式设置所有音频轨为 default。
-    # MKV 不改，避免多个同类型 default 轨影响播放器的自动选轨逻辑。
-    if muxer in ("mov", "mp4"):
-        cmd += ["-disposition:a", "1"]
-    # MOV/MP4 中 HEVC 统一写成 hvc1，解决 macOS Finder 空格无法预览的问题。
-    # 触发条件必须是「源视频编码是 HEVC」，不能只依赖源是否带 hev1 标签：
-    # Matroska/MKV 中的 HEVC 常见为 Video: hevc (Main)，没有 fourcc 标签，
-    # 但输出 MOV 时 ffmpeg 默认仍会写成 hev1。
-    # hvc1/hev1 是同一份 HEVC 码流的无损封装差异；ProRes/DNxHD/H.264 等由 is_hevc 排除。
-    if fix_hev1 and is_hevc and muxer in ("mov", "mp4"):
-        cmd += ["-tag:v", "hvc1"]
-    cmd.append(dst)
-    return cmd
 
 
 class RemuxApp:
-    def __init__(self, root, ffmpeg_path):
+    def __init__(self, root, ffmpeg_path, ffmpeg_bundled=False):
         self.root = root
         self.ffmpeg = ffmpeg_path
-        self.scan_results = []   # list of dict
-        # 勾选控制：ext(小写) -> BooleanVar / 按钮；按钮只做批量勾选，最终状态以每行为准
+        self.ffmpeg_bundled = ffmpeg_bundled
+
+        self.scan_results = []     # list of dict
+        self.row_by_iid = {}       # iid -> info dict (O(1) 查找)
         self.ext_vars = {}
         self.ext_buttons = {}
+        self._sort_col = None
+        self._sort_reverse = False
+
         self.running = False
         self.scanning = False
         self.cancel_flag = threading.Event()
         self.scan_cancel = threading.Event()
+        self._proc_lock = threading.Lock()
+        self.current_proc = None
         self.msg_queue = queue.Queue()
 
-        root.title(f"{APP_NAME}  v{APP_VERSION}  ·  Video Batch Remuxer")
-        root.geometry("980x720")
-        root.minsize(860, 620)
+        # 目标目录自动联动标志：用户未手动改过目标时，切换源目录会自动跟随更新
+        self._dst_is_auto = True
+        self._programmatic_dst = False
 
-        # macOS 应用菜单 + 「关于」对话框
+        root.title(f"{APP_NAME}  v{APP_VERSION}  ·  Video Batch Remuxer")
+        root.geometry("1000x740")
+        root.minsize(880, 620)
+
         self._build_app_menu(root)
 
         self.style = ttk.Style()
-        # 尽量使用系统原生主题
         try:
             available = self.style.theme_names()
             for pref in ("aqua", "clam", "vista", "default"):
@@ -339,54 +107,98 @@ class RemuxApp:
         except Exception:
             pass
 
+        cfg = load_config()
+        saved_container = cfg.get("container", "MOV")
+        if saved_container not in CONTAINERS:
+            saved_container = "MOV"
+
         self.src_var = tk.StringVar()
         self.dst_var = tk.StringVar()
-        self.container_var = tk.StringVar(value="MOV")
-        self.recursive_var = tk.BooleanVar(value=True)
-        self.keep_tree_var = tk.BooleanVar(value=True)
-        self.fix_hev1_var = tk.BooleanVar(value=True)
-        self.skip_existing_var = tk.BooleanVar(value=True)
-        self.overwrite_var = tk.BooleanVar(value=False)
+        self.container_var = tk.StringVar(value=saved_container)
+        self.recursive_var = tk.BooleanVar(value=bool(cfg.get("recursive", True)))
+        self.keep_tree_var = tk.BooleanVar(value=bool(cfg.get("keep_tree", True)))
+        self.fix_hev1_var = tk.BooleanVar(value=bool(cfg.get("fix_hev1", True)))
+        self.skip_existing_var = tk.BooleanVar(value=bool(cfg.get("skip_existing", True)))
+
+        # 监听目标路径栏手动编辑
+        self.dst_var.trace_add("write", self._on_dst_var_write)
 
         self._build_ui()
+        self._on_container_change(save=False)
         self._poll_queue()
-        src_note = "（工具内置·离线可用）" if self._is_bundled(self.ffmpeg) else "（系统/已安装）"
+
+        src_note = "（工具内置·离线可用）" if self.ffmpeg_bundled else "（系统/已安装）"
         self._log(f"已加载 ffmpeg{src_note}：{self.ffmpeg}")
+        self._check_ffmpeg_arch_note()
         self._log("请选择源文件夹和目标格式，然后扫描。")
 
+    def _check_ffmpeg_arch_note(self):
+        """在 Apple Silicon 上检测内置 ffmpeg 架构，仅确实为 x86_64 时记录温和提示。"""
+        if not self.ffmpeg_bundled or sys.platform != "darwin":
+            return
+        try:
+            machine = os.uname().machine
+        except Exception:
+            return
+        if machine != "arm64":
+            return
+        arches = detect_macho_arches(self.ffmpeg)
+        if arches and "arm64" not in arches and "arm64e" not in arches and "x86_64" in arches:
+            self._log(
+                "提示：当前为 Apple Silicon，内置 ffmpeg 为 x86_64 架构（正通过 Rosetta 2 运行）；"
+                "如需原生性能可使用 arm64 版应用或替换 bin/ffmpeg。"
+            )
+
+    def _persist_config(self):
+        save_config({
+            "container": self.container_var.get(),
+            "recursive": bool(self.recursive_var.get()),
+            "keep_tree": bool(self.keep_tree_var.get()),
+            "fix_hev1": bool(self.fix_hev1_var.get()),
+            "skip_existing": bool(self.skip_existing_var.get()),
+        })
+
     def _build_app_menu(self, root):
-        """构建应用菜单（含关于对话框）。"""
+        """构建应用菜单（含关于与打开日志目录）。"""
         try:
             menubar = tk.Menu(root)
-            # 在 macOS 上，第一个菜单会成为应用菜单
             app_menu = tk.Menu(menubar, tearoff=0)
             app_menu.add_command(label=f"关于 {APP_NAME}", command=self._show_about)
+            app_menu.add_command(label="打开日志目录", command=self._open_log_dir)
             app_menu.add_separator()
-            app_menu.add_command(label="退出", command=root.destroy)
+            app_menu.add_command(label="退出", command=self._on_close)
             menubar.add_cascade(label=APP_NAME, menu=app_menu)
 
             help_menu = tk.Menu(menubar, tearoff=0)
+            help_menu.add_command(label="打开日志目录", command=self._open_log_dir)
+            help_menu.add_separator()
             help_menu.add_command(label=f"关于 {APP_NAME}", command=self._show_about)
             menubar.add_cascade(label="帮助", menu=help_menu)
             root.config(menu=menubar)
         except Exception:
             pass
 
-    @staticmethod
-    def _show_about():
+    def _show_about(self):
+        ff_note = "ffmpeg 已内置 · 完全离线运行" if self.ffmpeg_bundled else "使用本机已安装的 ffmpeg"
         messagebox.showinfo(
             "关于",
             f"{APP_NAME}\n"
             f"Video Batch Remuxer\n\n"
             f"版本：v{APP_VERSION}\n"
             f"功能：批量无损重封装视频（MXF→MOV / HEVC 标签修复 / MKV→MP4）\n\n"
-            f"完全离线运行 · ffmpeg 已内置",
+            f"{ff_note}\n"
+            f"日志目录：{get_log_dir()}",
         )
 
     @staticmethod
+    def _open_log_dir():
+        log_dir = get_log_dir()
+        if not _open_in_file_manager(log_dir):
+            messagebox.showinfo("日志目录", f"日志目录位于：\n{log_dir}")
+
+    @staticmethod
     def _is_bundled(path):
-        tool_dir = resource_dir()
-        return os.path.normpath(path).startswith(os.path.normpath(tool_dir))
+        return is_path_under(path, resource_dir())
 
     # ------------------------- UI -------------------------
     def _build_ui(self):
@@ -408,14 +220,14 @@ class RemuxApp:
 
         hint = ttk.Label(
             path_frame,
-            text="提示：可拖入文件夹；选择源文件夹后默认在其下建立 remuxed 作为目标",
+            text="提示：可拖入文件夹；未手动指定目标时，默认跟随源文件夹在其下建立 remuxed",
             foreground="#888",
         )
         hint.grid(row=2, column=1, sticky="w", padx=4, pady=(2, 4))
 
         path_frame.columnconfigure(1, weight=1)
 
-        # 启用原生拖放（在不阻塞 UI 的情况下，失败也不影响主功能）
+        # 启用原生拖放（不阻塞 UI，失败也不影响主功能）
         self.root.after(150, self._setup_drop)
 
         # -- 选项 --
@@ -428,18 +240,27 @@ class RemuxApp:
             values=list(CONTAINERS.keys()), state="readonly", width=10,
         )
         fmt_cb.grid(row=0, column=1, sticky="w", padx=4)
-        fmt_cb.bind("<<ComboboxSelected>>", lambda e: self._on_container_change())
+        fmt_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_container_change(save=True))
 
-        ttk.Checkbutton(opt_frame, text="扫描子文件夹", variable=self.recursive_var).grid(
-            row=0, column=2, sticky="w", padx=14)
-        ttk.Checkbutton(opt_frame, text="保留子目录层级", variable=self.keep_tree_var).grid(
-            row=0, column=3, sticky="w", padx=14)
-        ttk.Checkbutton(opt_frame, text="修复 HEVC 标签(hvc1)", variable=self.fix_hev1_var).grid(
-            row=1, column=2, sticky="w", padx=14, pady=6)
-        ttk.Checkbutton(opt_frame, text="跳过已存在文件", variable=self.skip_existing_var).grid(
-            row=1, column=3, sticky="w", padx=14, pady=6)
+        ttk.Checkbutton(
+            opt_frame, text="扫描子文件夹", variable=self.recursive_var,
+            command=self._persist_config,
+        ).grid(row=0, column=2, sticky="w", padx=14)
+        ttk.Checkbutton(
+            opt_frame, text="保留子目录层级", variable=self.keep_tree_var,
+            command=self._persist_config,
+        ).grid(row=0, column=3, sticky="w", padx=14)
+        self.fix_hev1_cb = ttk.Checkbutton(
+            opt_frame, text="修复 HEVC 标签(hvc1，仅 MOV/MP4)", variable=self.fix_hev1_var,
+            command=self._persist_config,
+        )
+        self.fix_hev1_cb.grid(row=1, column=2, sticky="w", padx=14, pady=6)
+        ttk.Checkbutton(
+            opt_frame, text="跳过已存在文件", variable=self.skip_existing_var,
+            command=self._persist_config,
+        ).grid(row=1, column=3, sticky="w", padx=14, pady=6)
 
-        self.hint_var = tk.StringVar(value="MOV 输出：*.mov")
+        self.hint_var = tk.StringVar(value="输出：*.mov")
         ttk.Label(opt_frame, textvariable=self.hint_var, foreground="#555").grid(
             row=0, column=4, sticky="w", padx=14)
 
@@ -452,6 +273,8 @@ class RemuxApp:
         self.start_btn.pack(side="left", padx=5)
         self.cancel_btn = ttk.Button(btn_frame, text="取消", command=self._cancel, state="disabled")
         self.cancel_btn.pack(side="left", padx=5)
+        self.open_dst_btn = ttk.Button(btn_frame, text="打开目标文件夹", command=self._open_dst)
+        self.open_dst_btn.pack(side="left", padx=5)
         ttk.Button(btn_frame, text="清空日志", command=self._clear_log).pack(side="left", padx=5)
         self.status_var = tk.StringVar(value="就绪")
         ttk.Label(btn_frame, textvariable=self.status_var, foreground="#0a6").pack(side="right", padx=10)
@@ -460,35 +283,43 @@ class RemuxApp:
         list_frame = ttk.LabelFrame(self.root, text="③ 待转换文件")
         list_frame.pack(fill="both", expand=True, padx=8, pady=5)
 
-        # 勾选栏：上方按格式批量勾选，列表里点击任意行逐行调整。
         filter_frame = ttk.Frame(list_frame)
         filter_frame.pack(fill="x", padx=4, pady=(4, 2))
         ttk.Label(filter_frame, text="按格式勾选：").pack(side="left")
         self.filter_box = ttk.Frame(filter_frame)
         self.filter_box.pack(side="left", fill="x", expand=True)
+        self.select_failed_btn = ttk.Button(
+            filter_frame, text="仅选失败项", width=10, command=self._select_failed_only, state="disabled"
+        )
+        self.select_failed_btn.pack(side="left", padx=2)
         self.select_all_btn = ttk.Button(
             filter_frame, text="全选", width=8, command=self._toggle_select_all
         )
         self.select_all_btn.pack(side="left", padx=2)
         self.filter_count_var = tk.StringVar(value="")
         ttk.Label(filter_frame, textvariable=self.filter_count_var,
-                  foreground="#555", width=16).pack(side="left", padx=(8, 2))
-        ttk.Label(filter_frame, text="点击列表任意行可勾选/取消",
-                  foreground="#888").pack(side="left", padx=(6, 2))
+                  foreground="#555", width=14).pack(side="left", padx=(6, 2))
+        ttk.Label(filter_frame, text="点击行勾选 · 点击表头排序",
+                  foreground="#888").pack(side="left", padx=(4, 2))
 
         cols = ("sel", "file", "codec", "resolution", "duration", "size", "status")
         self.tree = ttk.Treeview(list_frame, columns=cols, show="headings", height=10)
-        headings = {
-            "sel": ("选", 42), "file": ("文件", 350), "codec": ("视频编码", 120),
+        self._base_headings = {
+            "sel": ("选", 42), "file": ("文件", 350), "codec": ("视频编码", 125),
             "resolution": ("分辨率", 100), "duration": ("时长", 85),
-            "size": ("大小", 85), "status": ("状态", 88),
+            "size": ("大小", 85), "status": ("状态", 95),
         }
         for c in cols:
-            self.tree.heading(c, text=headings[c][0])
-            self.tree.column(c, width=headings[c][1], anchor="w",
+            if c == "sel":
+                self.tree.heading(c, text=self._base_headings[c][0])
+            else:
+                self.tree.heading(
+                    c, text=self._base_headings[c][0],
+                    command=lambda col=c: self._sort_by(col),
+                )
+            self.tree.column(c, width=self._base_headings[c][1], anchor="w",
                              stretch=(c in ("file",)))
         self.tree.column("sel", anchor="center", stretch=False)
-        # 点击任意行切换勾选，避免用户只能点到很窄的“选”列。
         self.tree.bind("<Button-1>", self._on_tree_click)
         self.tree.bind("<space>", self._on_tree_space)
         vs = ttk.Scrollbar(list_frame, orient="vertical", command=self.tree.yview)
@@ -510,35 +341,63 @@ class RemuxApp:
         self.log = scrolledtext.ScrolledText(log_frame, height=8, state="disabled", wrap="word")
         self.log.pack(fill="both", expand=True, padx=4, pady=4)
 
-    def _on_container_change(self):
-        ext = CONTAINERS[self.container_var.get()]["ext"]
+    def _on_container_change(self, save=True):
+        container = self.container_var.get()
+        ext = CONTAINERS[container]["ext"]
         self.hint_var.set(f"输出：*{ext}")
+        if hasattr(self, "fix_hev1_cb"):
+            if container in ("MOV", "MP4"):
+                self.fix_hev1_cb.configure(state="normal")
+            else:
+                self.fix_hev1_cb.configure(state="disabled")
+        if save:
+            self._persist_config()
 
-    @staticmethod
-    def _default_target_for_source(src):
-        """选择源文件夹后，默认在源文件夹自身下建立 remuxed。"""
-        src = os.path.expanduser((src or "").strip())
-        if not src:
-            return src
-        src = os.path.normpath(src)
-        if os.path.basename(src).lower() == "remuxed":
-            return src
-        return os.path.join(src, "remuxed")
+    def _on_dst_var_write(self, *_args):
+        if self._programmatic_dst:
+            return
+        if not self.dst_var.get().strip():
+            # 清空后恢复自动联动
+            self._dst_is_auto = True
+        else:
+            self._dst_is_auto = False
+
+    def _set_dst(self, path, is_auto):
+        self._programmatic_dst = True
+        try:
+            self.dst_var.set(path)
+            self._dst_is_auto = is_auto
+        finally:
+            self._programmatic_dst = False
+
+    def _apply_source_path(self, src_path):
+        self.src_var.set(src_path)
+        if self._dst_is_auto or not self.dst_var.get().strip():
+            self._set_dst(default_target_for_source(src_path), is_auto=True)
 
     def _pick_src(self):
         d = filedialog.askdirectory(title="选择源文件夹")
         if d:
-            self.src_var.set(d)
-            if not self.dst_var.get():
-                self.dst_var.set(self._default_target_for_source(d))
+            self._apply_source_path(d)
 
     def _pick_dst(self):
         d = filedialog.askdirectory(title="选择目标文件夹")
         if d:
-            # 用户明确选择的目标路径原样使用，不再追加 output。
-            self.dst_var.set(d)
+            # 用户明确选择的目标路径原样使用，并关闭自动跟随
+            self._set_dst(d, is_auto=False)
 
-    def _normalize_dropped(self, path):
+    def _open_dst(self):
+        dst = os.path.expanduser(self.dst_var.get().strip())
+        if not dst:
+            messagebox.showinfo("提示", "尚未设置目标文件夹。")
+            return
+        if not os.path.isdir(dst):
+            messagebox.showinfo("提示", f"目标文件夹尚未创建：\n{dst}")
+            return
+        _open_in_file_manager(dst)
+
+    @staticmethod
+    def _normalize_dropped(path):
         """拖入项若是文件则取其所在目录；规范化路径。"""
         path = os.path.expanduser(path)
         if os.path.isfile(path):
@@ -553,40 +412,25 @@ class RemuxApp:
             self._log(f"（拖放不可用：{e}）")
             return
 
-        def make_drop(var, role):
+        def make_drop(role):
             def cb(path):
-                # 该回调在 AppKit/ctypes 的【临时 tstate】里执行。绝对不能在这里
-                # 调用 root.after()/任何 Tk() 方法——Tk 命令会绑定临时 tstate，
-                # 回调返回后 tstate 被销毁，Tcl 执行排队命令时
-                # PyEval_RestoreThread 用悬空 tstate -> native SIGSEGV。
-                # 只做纯数据计算并入队，UI 更新交给主线程 _poll_queue。
+                # 原生回调位于 AppKit/ctypes 临时 tstate，绝不直接调用 Tk，仅入队。
                 try:
                     p = self._normalize_dropped(path)
                     if role == "target":
-                        # 用户明确拖入的目标路径原样使用，不再追加 output。
-                        self.msg_queue.put(("setvar", var, p))
+                        self.msg_queue.put(("dstdrop", p))
                     else:
-                        # 源目录拖入后若目标为空，由主线程补默认输出路径；
-                        # 原生回调里不能读取 Tk Variable。
                         self.msg_queue.put(("srcdrop", p))
                 except Exception:
                     pass
             return cb
 
-        def make_click(entry):
-            # 同理：mouseDown 原生回调也在临时 tstate 里，UI 操作一律入队。
-            return lambda: self.msg_queue.put(("focus", entry))
-
-        ok1 = drop_target.enable_drop(
-            self.root, self.src_entry, make_drop(self.src_var, "source"), make_click(self.src_entry)
-        )
-        ok2 = drop_target.enable_drop(
-            self.root, self.dst_entry, make_drop(self.dst_var, "target"), make_click(self.dst_entry)
-        )
+        ok1 = drop_target.enable_drop(self.root, self.src_entry, make_drop("source"))
+        ok2 = drop_target.enable_drop(self.root, self.dst_entry, make_drop("target"))
         if ok1 and ok2:
             self._log("拖放已启用：可把文件夹直接拖入路径栏。")
 
-    # ------------------------- 日志 -------------------------
+    # ------------------------- 日志与主线程队列 -------------------------
     def _log(self, msg):
         self.msg_queue.put(("log", msg))
 
@@ -598,7 +442,8 @@ class RemuxApp:
     def _poll_queue(self):
         """主线程轮询队列，安全更新 UI。"""
         try:
-            while True:
+            # 批量处理队列消息，单次最多取 200 条避免极端情况下卡住主循环
+            for _ in range(200):
                 item = self.msg_queue.get_nowait()
                 kind = item[0]
                 if kind == "log":
@@ -608,54 +453,52 @@ class RemuxApp:
                     self.log.configure(state="disabled")
                 elif kind == "status":
                     self.status_var.set(item[1])
-                elif kind == "setvar":
-                    # 主线程安全更新路径栏（来自原生拖放回调）
-                    item[1].set(item[2])
+                elif kind == "dstdrop":
+                    self._set_dst(item[1], is_auto=False)
                 elif kind == "srcdrop":
-                    # 源目录拖入：主线程更新源路径；目标为空时默认源目录下 remuxed。
-                    src_path = item[1]
-                    self.src_var.set(src_path)
-                    if not self.dst_var.get().strip():
-                        self.dst_var.set(self._default_target_for_source(src_path))
-                elif kind == "focus":
-                    # 主线程安全聚焦输入框（来自原生 mouseDown 回调）
-                    item[1].focus_set()
+                    self._apply_source_path(item[1])
                 elif kind == "progress":
-                    pct = item[1]
+                    pct = max(0.0, min(100.0, float(item[1])))
                     self.progress["value"] = pct
                     self.prog_label.configure(text=f"{int(pct)}%")
                 elif kind == "tree":
                     iid, status = item[1], item[2]
                     if self.tree.exists(iid):
                         vals = list(self.tree.item(iid, "values"))
-                        vals[6] = status  # 状态列（"选"列插入后索引为 6）
+                        vals[6] = status
                         self.tree.item(iid, values=vals)
+                    info = self.row_by_iid.get(iid)
+                    if info is not None:
+                        info["last_status"] = status
                 elif kind == "worker_done":
-                    # 转换线程结束，回到主线程恢复按钮（子线程禁止直接操作 Tk）
-                    self._on_worker_done()
+                    fail_count = item[1]
+                    self._on_worker_done(fail_count)
                 elif kind == "scan_row":
                     self._append_scan_row(item[1])
                 elif kind == "scan_result":
-                    collected = item[1]
-                    self.status_var.set("扫描完成：%d 个文件" % len(collected))
-                    self._log("扫描完成，共 %d 个可转换文件。" % len(collected))
-                    if not collected:
-                        self._log("没有找到可转换的视频文件。")
+                    count, cancelled = item[1], item[2]
+                    if cancelled:
+                        self.status_var.set(f"扫描已取消：已发现 {count} 个文件")
+                        self._log(f"扫描已取消，当前列表保留 {count} 个文件。")
+                    else:
+                        self.status_var.set(f"扫描完成：{count} 个文件")
+                        self._log(f"扫描完成，共 {count} 个可转换文件。")
+                        if count == 0:
+                            self._log("没有找到可转换的视频文件。")
                     self._on_scan_done()
         except queue.Empty:
             pass
         except Exception:
-            # 轮询循环绝不能因单次 UI 更新异常而停摆
             log_crash("_poll_queue 异常:\n" + traceback.format_exc())
-        self.root.after(120, self._poll_queue)
+        self.root.after(100, self._poll_queue)
 
     # ------------------------- 扫描 -------------------------
     def _scan(self):
-        src = self.src_var.get().strip()
+        src = os.path.expanduser(self.src_var.get().strip())
         if not src or not os.path.isdir(src):
             messagebox.showwarning("提示", "请先选择有效的源文件夹。")
             return
-        if self.scanning:
+        if self.scanning or self.running:
             return
 
         self._clear_log()
@@ -664,106 +507,167 @@ class RemuxApp:
         for w in self.filter_box.winfo_children():
             w.destroy()
         self.ext_vars = {}
+        self.ext_buttons = {}
         self.filter_count_var.set("")
         self.scan_results = []
+        self.row_by_iid = {}
+        self._reset_sort_headers()
+        self.select_failed_btn.configure(state="disabled")
         self._log(f"开始扫描：{src}")
 
-        # 收集文件路径（只读目录项，很快；NAS 上也很少阻塞）
         recursive = self.recursive_var.get()
-        files = []
+        dst = os.path.expanduser(self.dst_var.get().strip())
+        exclude_dirs = [dst] if dst else []
+        # 如果默认输出目录尚未填但位于源下 remuxed，也防止扫进历史 remuxed
+        auto_remuxed = default_target_for_source(src)
+        if auto_remuxed and auto_remuxed not in exclude_dirs:
+            exclude_dirs.append(auto_remuxed)
+
         try:
-            if recursive:
-                for root, dirs, names in os.walk(src):
-                    for n in names:
-                        if Path(n).suffix.lower() in VIDEO_EXTS:
-                            files.append(os.path.join(root, n))
-            else:
-                for n in os.listdir(src):
-                    fp = os.path.join(src, n)
-                    if os.path.isfile(fp) and Path(n).suffix.lower() in VIDEO_EXTS:
-                        files.append(fp)
+            files = collect_video_files(src, recursive=recursive, exclude_dirs=exclude_dirs)
         except Exception as e:
             self._log(f"  [错误] 遍历文件夹失败：{e}")
             log_crash("_scan 遍历失败: " + traceback.format_exc())
             return
 
-        files.sort()
-        self._log(f"发现 {len(files)} 个视频文件，正在读取编码信息…")
+        self._log(f"发现 {len(files)} 个视频文件，正在并发读取编码信息…")
         if not files:
             self.status_var.set("扫描完成：0 个文件")
             self._log("没有找到可转换的视频文件。")
             return
 
-        # 探测每个文件的编码较慢（NAS 上尤其慢），放到后台线程，界面不冻结
         self.scanning = True
         self.scan_cancel.clear()
         self.scan_btn.configure(state="disabled")
         self.start_btn.configure(state="disabled")
-        self.status_var.set("扫描中… 0/%d" % len(files))
+        self.cancel_btn.configure(state="normal")
+        self.status_var.set(f"扫描中… 0/{len(files)}")
         threading.Thread(target=self._scan_worker, args=(src, files), daemon=True).start()
 
-    def _scan_worker(self, src, files):
-        """后台线程：逐个探测编码，结果通过队列回报，绝不直接操作 Tk。"""
-        total = len(files)
-        collected = []
+    def _probe_one_file(self, src, fp):
+        if self.scan_cancel.is_set():
+            return None
+        info = probe_streams(self.ffmpeg, fp)
+        if info is None:
+            return ("unrecognized", fp)
         try:
-            for i, fp in enumerate(files, 1):
-                if self.scan_cancel.is_set():
-                    self.msg_queue.put(("log", "扫描已取消。"))
-                    break
-                self.msg_queue.put(("status", "扫描中… %d/%d" % (i, total)))
-                info = probe_streams(self.ffmpeg, fp)
-                if info is None:
-                    self.msg_queue.put(("log", "  [跳过] 无法识别：%s" % os.path.basename(fp)))
-                    continue
-                try:
-                    size = os.path.getsize(fp)
-                except OSError:
-                    size = 0
-                try:
-                    rel = os.path.relpath(fp, src)
-                except ValueError:
-                    rel = os.path.basename(fp)
-                info.update({"path": fp, "rel": rel, "size": size})
-                collected.append(info)
-                self.msg_queue.put(("scan_row", info))
+            size = os.path.getsize(fp)
+        except OSError:
+            size = 0
+        try:
+            rel = os.path.relpath(fp, src)
+        except ValueError:
+            rel = os.path.basename(fp)
+        info.update({"path": fp, "rel": rel, "size": size})
+        return ("ok", info)
+
+    def _scan_worker(self, src, files):
+        """后台并发探测编码，结果通过队列回报主线程，支持随时取消。"""
+        total = len(files)
+        found = 0
+        done_cnt = 0
+        workers = min(4, max(1, total))
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                future_map = {pool.submit(self._probe_one_file, src, fp): fp for fp in files}
+                for fut in as_completed(future_map):
+                    if self.scan_cancel.is_set():
+                        for pending in future_map:
+                            pending.cancel()
+                        break
+                    done_cnt += 1
+                    self.msg_queue.put(("status", f"扫描中… {done_cnt}/{total}"))
+                    try:
+                        res = fut.result()
+                    except Exception:
+                        continue
+                    if not res:
+                        continue
+                    kind, payload = res
+                    if kind == "unrecognized":
+                        self.msg_queue.put(("log", f"  [跳过] 无法识别：{os.path.basename(payload)}"))
+                    else:
+                        found += 1
+                        self.msg_queue.put(("scan_row", payload))
         except Exception:
             log_crash("_scan_worker 异常:\n" + traceback.format_exc())
             self.msg_queue.put(("log", "  [错误] 扫描过程出现异常，详见崩溃日志。"))
         finally:
-            self.msg_queue.put(("scan_result", collected))
+            self.msg_queue.put(("scan_result", found, self.scan_cancel.is_set()))
 
     def _on_scan_done(self):
         self.scanning = False
+        # 并发扫描返回顺序不定，完成后按相对路径统一整理列表顺序
+        self.scan_results.sort(key=lambda x: x["rel"].lower())
+        self._reorder_tree_from_results()
         self._build_ext_filter()
         self.scan_btn.configure(state="normal")
         self.start_btn.configure(state="normal")
+        self.cancel_btn.configure(state="disabled")
+
+    def _format_codec_label(self, info):
+        if info.get("video_streams", 0) == 0:
+            return "仅音频"
+        codec = (info.get("video_codec") or "?").upper()
+        if info.get("is_hevc", False):
+            codec += " (HEVC)"
+        return codec
 
     def _append_scan_row(self, info):
         """在主线程把单条扫描结果插入列表。"""
-        codec = (info["video_codec"] or "?").upper()
-        if info.get("is_hevc", False):
-            # hvc1 修复现在覆盖所有 HEVC 源（包括无 fourcc 标签的 Matroska/MKV）。
-            # 列表只标 HEVC，避免用户关闭“修复 HEVC 标签”后显示与实际不符。
-            codec += " (HEVC)"
-        dur = self._fmt_duration(info["duration"])
+        codec = self._format_codec_label(info)
+        dur = fmt_duration(info["duration"])
         res = f"{info['width']}x{info['height']}" if info["width"] else "-"
         iid = self.tree.insert("", "end", values=(
             "☑", info["rel"], codec, res, dur, human_size(info["size"]), "待转换"
         ))
         info["iid"] = iid
         info["ext"] = os.path.splitext(info["path"])[1].lower()
-        info["row_enabled"] = True   # 逐行勾选开关（与格式勾选独立）
-        info["enabled"] = True       # 最终结果 = 格式勾选 AND row_enabled
+        info["row_enabled"] = True
+        info["enabled"] = True
+        info["last_status"] = "待转换"
         self.scan_results.append(info)
+        self.row_by_iid[iid] = info
 
-    @staticmethod
-    def _fmt_duration(sec):
-        if sec is None:
-            return "-"
-        sec = int(sec)
-        h, m, s = sec // 3600, (sec % 3600) // 60, sec % 60
-        return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+    # ------------------------- 排序 -------------------------
+    def _reset_sort_headers(self):
+        self._sort_col = None
+        self._sort_reverse = False
+        for c, (label, _) in self._base_headings.items():
+            self.tree.heading(c, text=label)
+
+    def _reorder_tree_from_results(self):
+        for idx, info in enumerate(self.scan_results):
+            iid = info.get("iid")
+            if iid and self.tree.exists(iid):
+                self.tree.move(iid, "", idx)
+
+    def _sort_by(self, col):
+        if self.scanning or self.running or not self.scan_results:
+            return
+        if self._sort_col == col:
+            self._sort_reverse = not self._sort_reverse
+        else:
+            self._sort_col = col
+            self._sort_reverse = False
+
+        key_funcs = {
+            "file": lambda i: i.get("rel", "").lower(),
+            "codec": lambda i: self._format_codec_label(i).lower(),
+            "resolution": lambda i: ((i.get("width") or 0) * (i.get("height") or 0), i.get("width") or 0),
+            "duration": lambda i: i.get("duration") if i.get("duration") is not None else -1.0,
+            "size": lambda i: i.get("size", 0),
+            "status": lambda i: i.get("last_status", ""),
+        }
+        key_fn = key_funcs.get(col)
+        if key_fn is None:
+            return
+        self.scan_results.sort(key=key_fn, reverse=self._sort_reverse)
+        self._reorder_tree_from_results()
+
+        arrow = " ▼" if self._sort_reverse else " ▲"
+        for c, (label, _) in self._base_headings.items():
+            self.tree.heading(c, text=(label + arrow) if c == col else label)
 
     # ------------------------- 勾选控制 -------------------------
     def _build_ext_filter(self):
@@ -789,7 +693,10 @@ class RemuxApp:
         self._refresh_rows()
 
     def _on_format_toggle(self, ext):
-        """按格式批量勾选/取消；这只是批量操作，最终仍以每行为准。"""
+        """按格式批量勾选/取消；最终仍以每行为准。"""
+        if self.running or self.scanning:
+            self._refresh_ext_counters()
+            return
         var = self.ext_vars.get(ext)
         if var is None:
             return
@@ -797,33 +704,49 @@ class RemuxApp:
         for info in self.scan_results:
             if info.get("ext") == ext:
                 info["row_enabled"] = checked
-        self._refresh_rows()
+                self._sync_single_row_display(info)
+        self._refresh_ext_counters()
 
-    def _refresh_rows(self):
-        """把每行的勾选状态同步到显示，并刷新格式按钮和计数。"""
+    def _sync_single_row_display(self, info):
+        enabled = bool(info.get("row_enabled", True))
+        info["enabled"] = enabled
+        iid = info.get("iid")
+        if iid and self.tree.exists(iid):
+            vals = list(self.tree.item(iid, "values"))
+            vals[0] = "☑" if enabled else "☐"
+            if vals[6] in ("待转换", "已排除"):
+                vals[6] = "待转换" if enabled else "已排除"
+                info["last_status"] = vals[6]
+            self.tree.item(iid, values=vals)
+
+    def _refresh_ext_counters(self):
+        counts = {}
+        selected_counts = {}
         for info in self.scan_results:
-            enabled = bool(info.get("row_enabled", True))
-            info["enabled"] = enabled
-            iid = info.get("iid")
-            if iid and self.tree.exists(iid):
-                vals = list(self.tree.item(iid, "values"))
-                vals[0] = "☑" if enabled else "☐"
-                # 只改尚未开始转换的行，不覆盖已转换结果
-                if vals[6] in ("待转换", "已排除"):
-                    vals[6] = "待转换" if enabled else "已排除"
-                self.tree.item(iid, values=vals)
+            ext = info.get("ext")
+            if not ext:
+                continue
+            counts[ext] = counts.get(ext, 0) + 1
+            if info.get("row_enabled", True):
+                selected_counts[ext] = selected_counts.get(ext, 0) + 1
 
         for ext, var in self.ext_vars.items():
-            rows = [i for i in self.scan_results if i.get("ext") == ext]
-            if not rows:
+            tot = counts.get(ext, 0)
+            if not tot:
                 continue
-            selected = sum(1 for i in rows if i.get("row_enabled", True))
-            var.set(selected > 0)
+            sel = selected_counts.get(ext, 0)
+            var.set(sel > 0)
             btn = self.ext_buttons.get(ext)
             if btn is not None:
-                btn.configure(text=f"{ext.lstrip('.').upper()} ({selected}/{len(rows)})")
+                btn.configure(text=f"{ext.lstrip('.').upper()} ({sel}/{tot})")
 
         self._update_filter_count()
+
+    def _refresh_rows(self):
+        """全量同步列表行显示与顶部按钮计数。"""
+        for info in self.scan_results:
+            self._sync_single_row_display(info)
+        self._refresh_ext_counters()
 
     def _update_filter_count(self):
         enabled = sum(1 for info in self.scan_results if info.get("row_enabled", True))
@@ -833,31 +756,48 @@ class RemuxApp:
             self.select_all_btn.configure(text="全不选" if total and enabled == total else "全选")
 
     def _set_all_filter(self, value):
-        """全选/全不选：直接设置每一行的勾选状态。"""
+        if self.running or self.scanning:
+            return
         for info in self.scan_results:
             info["row_enabled"] = bool(value)
         self._refresh_rows()
 
     def _set_all_rows(self, value):
-        """兼容旧调用名。"""
         self._set_all_filter(value)
 
     def _toggle_select_all(self):
+        if self.running or self.scanning:
+            return
         total = len(self.scan_results)
         enabled = sum(1 for info in self.scan_results if info.get("row_enabled", True))
         self._set_all_filter(enabled != total)
 
-    def _toggle_row(self, iid):
-        """切换单个文件的勾选；返回是否找到该行。"""
+    def _select_failed_only(self):
+        """一键仅勾选上次失败的项，方便重跑。"""
+        if self.running or self.scanning:
+            return
+        failed = 0
         for info in self.scan_results:
-            if info.get("iid") == iid:
-                info["row_enabled"] = not info.get("row_enabled", True)
-                self._refresh_rows()
-                return True
-        return False
+            is_fail = str(info.get("last_status", "")).startswith("✗")
+            info["row_enabled"] = is_fail
+            if is_fail:
+                failed += 1
+        self._refresh_rows()
+        if failed:
+            self._log(f"已仅勾选 {failed} 个失败文件，可重新点击「开始转换」。")
+
+    def _toggle_row(self, iid):
+        """O(1) 切换单个文件的勾选，并仅重绘这一行。"""
+        info = self.row_by_iid.get(iid)
+        if info is None:
+            return False
+        info["row_enabled"] = not info.get("row_enabled", True)
+        self._sync_single_row_display(info)
+        self._refresh_ext_counters()
+        return True
 
     def _on_tree_click(self, event):
-        """点击列表任意一行即可勾选/取消。"""
+        """点击列表任意一行勾选/取消，同时同步焦点以便紧接按空格键操作。"""
         if self.running or self.scanning:
             return
         if self.tree.identify_region(event.x, event.y) != "cell":
@@ -865,10 +805,12 @@ class RemuxApp:
         iid = self.tree.identify_row(event.y)
         if not iid:
             return
+        self.tree.focus(iid)
+        self.tree.selection_set(iid)
         if self._toggle_row(iid):
             return "break"
 
-    def _on_tree_space(self, event):
+    def _on_tree_space(self, _event):
         """空格键切换当前焦点行的勾选。"""
         if self.running or self.scanning:
             return
@@ -881,120 +823,212 @@ class RemuxApp:
 
     # ------------------------- 转换 -------------------------
     def _start(self):
-        if self.running:
+        if self.running or self.scanning:
             return
         if not self.scan_results:
             messagebox.showwarning("提示", "请先扫描文件。")
             return
-        dst = self.dst_var.get().strip()
+        dst = os.path.expanduser(self.dst_var.get().strip())
         if not dst:
             messagebox.showwarning("提示", "请选择目标文件夹。")
             return
 
         container = self.container_var.get()
         ext = CONTAINERS[container]["ext"]
-        src = self.src_var.get().strip()
 
-        # 所有 Tk 变量必须在主线程读取成普通值，再参与预过滤和后台线程。
-        overwrite_existing = self.overwrite_var.get()
-        skip_existing = self.skip_existing_var.get()
-        fix_hev1 = self.fix_hev1_var.get()
+        # 在主线程读取全部 Tk 变量为普通值，后台线程绝不访问 Tk 对象
+        keep_tree = bool(self.keep_tree_var.get())
+        skip_existing = bool(self.skip_existing_var.get())
+        fix_hev1 = bool(self.fix_hev1_var.get())
+        self._persist_config()
 
-        # 计算每个文件的目标路径，预先过滤
-        jobs = []
-        skipped_existing = 0
-        skipped_filtered = 0
-        for info in self.scan_results:
-            # 格式筛选/逐行勾选未选中的文件不参与转换
-            if not info.get("enabled", True):
-                skipped_filtered += 1
-                continue
-            rel = info["rel"]
-            if self.keep_tree_var.get():
-                out_rel = os.path.splitext(rel)[0] + ext
-            else:
-                out_rel = os.path.splitext(os.path.basename(rel))[0] + ext
-            dst_path = os.path.join(dst, out_rel)
+        plan = compute_output_plan(self.scan_results, dst, container, keep_tree)
+        jobs = plan["jobs"]
+        skipped_filtered = plan["skipped_filtered"]
+        same_as_source = plan["same_as_source"]
+        collisions = plan["collisions"]
 
-            # 防止源=目标同一路径
-            if os.path.abspath(dst_path) == os.path.abspath(info["path"]):
-                self._log(f"  [跳过] 源与目标相同：{rel}")
-                self._mark(info["iid"], "跳过")
-                continue
-            if not overwrite_existing and skip_existing and os.path.exists(dst_path):
-                # “跳过已存在”不能只判断文件存在。对于 HEVC→MOV/MP4，
-                # 历史版本可能产出无法在 macOS 预览的 hev1 文件；这类文件必须允许重转。
-                needs_retry = False
-                if (
-                    fix_hev1
-                    and container in ("MOV", "MP4")
-                    and info.get("is_hevc", False)
-                ):
-                    v = probe_streams(self.ffmpeg, dst_path)
-                    if (
-                        not v
-                        or not v.get("is_hevc")
-                        or v.get("video_tag") != "hvc1"
-                    ):
-                        needs_retry = True
-
-                if not needs_retry:
-                    skipped_existing += 1
-                    self._log(f"  [跳过] 目标已存在：{out_rel}")
-                    self._mark(info["iid"], "已存在")
-                    continue
-
-                self._log(f"  [重转] 已存在文件 HEVC 标签不合规：{out_rel}")
-            jobs.append((info, dst_path, out_rel))
+        for info in same_as_source:
+            self._log(f"  [跳过] 源与目标相同：{info['rel']}")
+            self._mark(info["iid"], "跳过")
 
         if skipped_filtered:
             self._log(f"  [筛选] 跳过未勾选的文件：{skipped_filtered} 个")
+
+        if collisions:
+            sample = "\n".join(
+                f"  • {info['rel']}  →  {resolved}"
+                for info, _orig, resolved in collisions[:5]
+            )
+            more = f"\n  … 另有 {len(collisions) - 5} 个" if len(collisions) > 5 else ""
+            ok_proceed = messagebox.askyesno(
+                "检测到同名输出冲突",
+                f"当前未勾选「保留子目录层级」（或存在同名不同扩展文件），"
+                f"共发现 {len(collisions)} 个输出文件重名。\n\n"
+                f"为避免覆盖，工具将自动追加序号重命名：\n{sample}{more}\n\n"
+                f"是否继续转换？（选「否」可返回勾选「保留子目录层级」）",
+            )
+            if not ok_proceed:
+                return
+            for info, orig_rel, resolved_rel in collisions:
+                self._log(f"  [防重名] {info['rel']}：{orig_rel} → {resolved_rel}")
+
         if not jobs:
-            messagebox.showinfo("提示", "没有需要转换的文件（请检查格式筛选/勾选）。")
+            messagebox.showinfo("提示", "没有需要转换的文件（请检查勾选或目标路径）。")
             return
 
         self.running = True
         self.cancel_flag.clear()
         self.scan_btn.configure(state="disabled")
         self.start_btn.configure(state="disabled")
+        self.select_failed_btn.configure(state="disabled")
         self.cancel_btn.configure(state="normal")
         self.progress["value"] = 0
         self.prog_label.configure(text="0%")
         self._log(f"开始转换 {len(jobs)} 个文件 → {container} ({ext})")
 
-        # 关键：所有 Tk 变量已在主线程读取成普通值（见上方 overwrite/skip/fix）。
-        # tkinter 的 Variable.get() 会进入 Tcl 解释器，而 Tcl/Tk 不是线程安全的：
-        # 从子线程调用会导致 native 崩溃(SIGSEGV)，sys.excepthook 根本抓不到。
-        # worker thread 内不得出现任何 .get()/Tk 方法调用。
         t = threading.Thread(
-            target=self._worker, args=(jobs, container, fix_hev1), daemon=True
+            target=self._worker,
+            args=(jobs, container, fix_hev1, skip_existing),
+            daemon=True,
         )
         t.start()
 
     def _mark(self, iid, status):
         self.msg_queue.put(("tree", iid, status))
 
-    def _worker(self, jobs, container, fix_hev1):
+    def _terminate_current_proc(self):
+        """立即终止正在执行的 ffmpeg 进程。"""
+        with self._proc_lock:
+            proc = self.current_proc
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        except Exception:
+            pass
+
+    def _run_ffmpeg_with_progress(self, cmd, idx, total, duration, iid):
+        """
+        使用 Popen 运行 ffmpeg 并实时读取 -progress pipe:1 更新单文件与总进度。
+        返回 (returncode, stderr_text)。
+        """
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        with self._proc_lock:
+            self.current_proc = proc
+
+        stderr_chunks = []
+
+        def _drain_stderr():
+            try:
+                if proc.stderr is not None:
+                    data = proc.stderr.read()
+                    if data:
+                        stderr_chunks.append(data)
+            except Exception:
+                pass
+
+        err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        err_thread.start()
+
+        last_ui_ts = 0.0
+        cur_time = 0.0
+        cur_speed = ""
+
+        try:
+            if proc.stdout is not None:
+                for raw in proc.stdout:
+                    if self.cancel_flag.is_set():
+                        self._terminate_current_proc()
+                        break
+                    line = raw.decode("utf-8", "replace")
+                    parsed = parse_progress_line(line)
+                    if not parsed:
+                        continue
+                    pk, pv = parsed
+                    if pk == "time_sec":
+                        cur_time = pv
+                    elif pk == "speed":
+                        cur_speed = pv
+                    elif pk == "progress":
+                        now = time.monotonic()
+                        if pv == "end" or (now - last_ui_ts >= 0.15):
+                            last_ui_ts = now
+                            if duration and duration > 0:
+                                file_frac = min(1.0, cur_time / duration)
+                                overall_pct = ((idx - 1) + file_frac) / total * 100.0
+                                self.msg_queue.put(("progress", overall_pct))
+                                file_pct = int(file_frac * 100)
+                                speed_txt = f" · {cur_speed}" if cur_speed else ""
+                                self.msg_queue.put((
+                                    "status",
+                                    f"正在转换 {idx}/{total} · {file_pct}%{speed_txt}",
+                                ))
+                                self._mark(iid, f"转换中 {file_pct}%")
+                            elif cur_speed:
+                                self.msg_queue.put((
+                                    "status",
+                                    f"正在转换 {idx}/{total} ({cur_speed})",
+                                ))
+            proc.wait()
+        finally:
+            err_thread.join(timeout=2.0)
+            with self._proc_lock:
+                if self.current_proc is proc:
+                    self.current_proc = None
+
+        stderr_text = b"".join(stderr_chunks).decode("utf-8", "replace").strip()
+        return proc.returncode, stderr_text
+
+    def _worker(self, jobs, container, fix_hev1, skip_existing):
         """后台转换线程。禁止访问任何 tkinter 对象——状态一律用入参 + 队列传递。"""
         total = len(jobs)
-        ok = fail = 0
+        ok = skip = fail = 0
+        cancelled = False
         try:
             for idx, (info, dst_path, out_rel) in enumerate(jobs, 1):
                 if self.cancel_flag.is_set():
+                    cancelled = True
                     self._log("用户取消，停止转换。")
                     break
 
-                # 单个文件的全部处理都包在 try 内：任何一个文件出错都不影响后续文件，
-                # 更不会让异常冒到线程顶层导致进程崩溃。
                 tmp_path = None
                 try:
-                    pct = (idx - 1) / total * 100
+                    pct = (idx - 1) / total * 100.0
                     self.msg_queue.put(("progress", pct))
-                    self.msg_queue.put(("status", f"正在转换 {idx}/{total}"))
+                    self.msg_queue.put(("status", f"正在处理 {idx}/{total}"))
+
+                    # 跳过已存在 + HEVC hvc1 合规复检放到后台线程，避免阻塞 UI
+                    if skip_existing and os.path.exists(dst_path):
+                        self._mark(info["iid"], "校验中…")
+                        action, detail = check_existing_output(
+                            self.ffmpeg, dst_path, container, fix_hev1, info.get("is_hevc", False),
+                        )
+                        if self.cancel_flag.is_set():
+                            cancelled = True
+                            self._log("用户取消，停止转换。")
+                            break
+                        if action == "skip":
+                            skip += 1
+                            self._log(f"[{idx}/{total}] [跳过] 目标已存在：{out_rel}")
+                            self._mark(info["iid"], "已存在")
+                            continue
+                        if action == "retry_hevc":
+                            self._log(f"[{idx}/{total}] [重转] 已存在文件 HEVC 标签不合规({detail})：{out_rel}")
+
                     self._log(f"[{idx}/{total}] {info['rel']}")
                     self._mark(info["iid"], "转换中…")
 
-                    # 网络路径（NAS）上创建目录可能失败，单独捕获
                     try:
                         os.makedirs(os.path.dirname(dst_path), exist_ok=True)
                     except Exception as e:
@@ -1004,10 +1038,9 @@ class RemuxApp:
                         fail += 1
                         continue
 
-                    # 关键：临时文件必须保留目标容器扩展名，否则 ffmpeg 无法确定 muxer。
+                    # 临时文件保留目标容器扩展名，确保 ffmpeg 与文件系统兼容
                     base, ext = os.path.splitext(dst_path)
                     tmp_path = base + ".remux" + ext
-
                     if os.path.exists(tmp_path):
                         try:
                             os.remove(tmp_path)
@@ -1015,36 +1048,41 @@ class RemuxApp:
                             pass
 
                     cmd = build_remux_cmd(
-                        self.ffmpeg, info["path"], tmp_path, container,
-                        fix_hev1, info.get("is_hevc", False),
+                        self.ffmpeg,
+                        info["path"],
+                        tmp_path,
+                        container,
+                        fix_hev1,
+                        is_hevc=info.get("is_hevc", False),
+                        video_streams=info.get("video_streams", 1),
+                        primary_video_idx=info.get("primary_video_idx", 0),
+                        progress_pipe=True,
                     )
                     try:
-                        proc = subprocess.run(
-                            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            creationflags=CREATE_NO_WINDOW,
+                        rc, stderr = self._run_ffmpeg_with_progress(
+                            cmd, idx, total, info.get("duration"), info["iid"]
                         )
-                        stderr = proc.stderr.decode("utf-8", "replace").strip()
                     except Exception as e:
-                        proc = None
+                        rc = -1
                         stderr = str(e)
 
                     if self.cancel_flag.is_set():
-                        if tmp_path and os.path.exists(tmp_path):
-                            try:
-                                os.remove(tmp_path)
-                            except OSError:
-                                pass
+                        cancelled = True
+                        self._mark(info["iid"], "已取消")
                         self._log("已取消，清理临时文件。")
                         break
 
                     # 验证：临时文件存在且非空且能被识别
                     valid = False
-                    if (proc is not None and proc.returncode == 0
-                            and os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 0):
+                    if rc == 0 and os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 0:
                         v = probe_streams(self.ffmpeg, tmp_path)
                         if v and (v["video_streams"] > 0 or v["audio_streams"] > 0):
-                            if (fix_hev1 and container in ("MOV", "MP4")
-                                    and info.get("is_hevc", False)):
+                            if (
+                                fix_hev1
+                                and container in ("MOV", "MP4")
+                                and info.get("is_hevc", False)
+                                and info.get("video_streams", 1) > 0
+                            ):
                                 if v.get("is_hevc") and v.get("video_tag") == "hvc1":
                                     valid = True
                                 else:
@@ -1053,27 +1091,14 @@ class RemuxApp:
                                 valid = True
 
                     if valid:
-                        # NAS 上 os.replace 可能因权限/网络中断失败：先尝试原子替换，
-                        # 失败则退化为「删除目标 + 复制」，再失败则记为该文件失败。
-                        replaced = False
                         try:
-                            os.replace(tmp_path, dst_path)
-                            replaced = True
-                        except Exception:
-                            try:
-                                if os.path.exists(dst_path):
-                                    os.remove(dst_path)
-                                shutil.copy2(tmp_path, dst_path)
-                                os.remove(tmp_path)
-                                replaced = True
-                            except Exception as e2:
-                                log_crash("落盘失败 %s: %s" % (dst_path, traceback.format_exc()))
-                                self._log(f"  [失败] 写入目标失败：{e2}")
-                        if replaced:
+                            safe_replace_file(tmp_path, dst_path)
                             self._log(f"  [成功] → {out_rel}  ({human_size(os.path.getsize(dst_path))})")
                             self._mark(info["iid"], "✓ 成功")
                             ok += 1
-                        else:
+                        except Exception as e2:
+                            log_crash("落盘失败 %s: %s" % (dst_path, traceback.format_exc()))
+                            self._log(f"  [失败] 写入目标失败：{e2}")
                             self._mark(info["iid"], "✗ 失败")
                             fail += 1
                     else:
@@ -1082,13 +1107,11 @@ class RemuxApp:
                         fail += 1
 
                 except Exception:
-                    # 兜底：任何未预料的异常都只记日志，不让它冲出 for 循环
                     log_crash("单文件处理异常 %s:\n%s" % (info.get("rel"), traceback.format_exc()))
                     self._log(f"  [失败] {info['rel']}  处理异常（详见崩溃日志）")
                     self._mark(info["iid"], "✗ 失败")
                     fail += 1
                 finally:
-                    # 清理可能残留的临时文件（成功路径下它已被 replace/copy 移走，不会存在）
                     if tmp_path and os.path.exists(tmp_path):
                         try:
                             os.remove(tmp_path)
@@ -1097,66 +1120,68 @@ class RemuxApp:
         except Exception:
             log_crash("_worker 顶层异常:\n" + traceback.format_exc())
         finally:
-            self.msg_queue.put(("progress", 100))
-            self.msg_queue.put(("status", "完成"))
-            self._log(f"===== 完成：成功 {ok}，失败 {fail} =====")
+            if not cancelled:
+                self.msg_queue.put(("progress", 100))
+                self.msg_queue.put(("status", "完成"))
+            else:
+                self.msg_queue.put(("status", "已取消"))
+            tag = "已取消" if cancelled else "完成"
+            self._log(f"===== {tag}：成功 {ok}，跳过 {skip}，失败 {fail} =====")
             self.running = False
-            # 关键：子线程绝不直接操作 Tk，改用队列消息回到主线程恢复按钮
-            self.msg_queue.put(("worker_done",))
+            self.msg_queue.put(("worker_done", fail))
 
-    def _on_worker_done(self):
+    def _on_worker_done(self, fail_count):
         self.scan_btn.configure(state="normal")
         self.start_btn.configure(state="normal")
         self.cancel_btn.configure(state="disabled")
+        self.select_failed_btn.configure(state=("normal" if fail_count > 0 else "disabled"))
 
     def _cancel(self):
         if self.running:
             self.cancel_flag.set()
             self.cancel_btn.configure(state="disabled")
-            self._log("正在取消…")
+            self._log("正在取消并终止当前 ffmpeg 进程…")
+            threading.Thread(target=self._terminate_current_proc, daemon=True).start()
         elif self.scanning:
             self.scan_cancel.set()
+            self.cancel_btn.configure(state="disabled")
             self._log("正在取消扫描…")
+
+    def _on_close(self):
+        if self.running:
+            if not messagebox.askyesno("确认退出", "当前有视频正在转换，确定立即中断并退出吗？"):
+                return
+            self.cancel_flag.set()
+            self._terminate_current_proc()
+        elif self.scanning:
+            self.scan_cancel.set()
+        self._persist_config()
+        self.root.destroy()
 
 
 def main():
-    install_crash_hooks()  # 未捕获异常写日志，避免无声闪退无从排查
+    install_crash_hooks()
     ffmpeg, bundled = find_ffmpeg()
     root = tk.Tk()
-    root.withdraw()  # 探测阶段先隐藏窗口
+    root.withdraw()
 
     if ffmpeg is None:
         messagebox.showerror(
             "缺少 ffmpeg",
             "未找到可用的 ffmpeg。\n\n"
-            "本工具已随附 ffmpeg，但当前环境无法执行它。常见原因：\n"
-            "  1) 随附的 ffmpeg 是 x86_64 版，而当前是 Apple Silicon 且未安装 Rosetta 2；\n"
-            "  2) 文件损坏或被系统安全策略拦截。\n\n"
+            "本工具可优先使用随附的 bin/ffmpeg，但当前环境未能找到或执行它。常见原因：\n"
+            "  1) 随附的 ffmpeg 架构与本机不匹配（如 x86_64 版运行在未装 Rosetta 2 的 Apple Silicon）；\n"
+            "  2) 文件未放置、损坏或被系统安全策略拦截。\n\n"
             "解决办法：\n"
-            "  · Apple Silicon 且无网络：请先在有网机器上装好 Rosetta 2，或改用 arm64 版 ffmpeg；\n"
-            "  · 或将可用的 ffmpeg 放到本工具目录的 bin/ 文件夹下。",
+            "  · 将对应架构的 ffmpeg 放到本工具目录的 bin/ 文件夹下；\n"
+            "  · 或在本机安装 ffmpeg（如 brew install ffmpeg）。",
         )
         root.destroy()
         sys.exit(1)
 
-    # 架构兼容性提示：随附的是 x86_64 二进制，在 Apple Silicon 上需 Rosetta
-    try:
-        machine = os.uname().machine  # macOS: arm64 / x86_64
-    except Exception:
-        machine = ""
-    if bundled and machine == "arm64":
-        # 尝试判断 x86_64 二进制是否真能在该机器运行（有 Rosetta 则 -version 已通过）
-        messagebox.showinfo(
-            "提示",
-            "检测到当前是 Apple Silicon 芯片。\n\n"
-            "本工具随附的是 x86_64 版 ffmpeg，已验证可运行（系统已装 Rosetta 2）。\n"
-            "若换到未装 Rosetta 2 的 Mac，请把 arm64 版 ffmpeg 放入 bin/ 目录替换即可。",
-        )
-
     root.deiconify()
-    app = RemuxApp(root, ffmpeg)
-    # macOS 下 Command+Q / 关闭窗口
-    root.protocol("WM_DELETE_WINDOW", root.destroy)
+    app = RemuxApp(root, ffmpeg, ffmpeg_bundled=bundled)
+    root.protocol("WM_DELETE_WINDOW", app._on_close)
     root.mainloop()
 
 

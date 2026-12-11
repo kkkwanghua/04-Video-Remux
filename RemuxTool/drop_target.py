@@ -4,35 +4,51 @@
 macOS 原生文件/文件夹拖放支持（纯标准库，ctypes + Objective-C 运行时）。
 不依赖 tkinterdnd2 / pyobjc，可直接打包进自包含 app。
 
-v2（重要稳定性修复）：
-  - 为每一种 objc_msgSend 签名创建【独立】的函数指针，绝不修改全局共享的
-    objc_msgSend.restype/argtypes。旧版在 AppKit 回调栈内反复改全局签名并重入，
-    会造成 native 崩溃(SIGSEGV)——Python 层钩子完全抓不到。
-  - 拖放类型字符串用 alloc/initWithUTF8String: 持有，不再缓存 autoreleased 对象
-    （pool drain 后变野指针）。
-  - performDragOperation: 返回类型用正确的 BOOL(1字节 signed char)，编码 c@:@。
-  - 诊断日志写到 /tmp/remux_drop.log，native 崩溃前也能看到进行到哪一步。
-
-用法：
-    from drop_target import enable_drop
-    enable_drop(root, entry_widget, on_drop=lambda path: ..., on_click=lambda: ...)
+v3（v1.3.0 稳定性与交互增强）：
+  - 修正协议查询函数名（objc_getProtocol）并声明 64 位 restype/argtypes，消除指针截断隐患。
+  - 修正 NSDraggingDestination 协议方法名与 ABI 签名：
+    draggingUpdated: (Q@:@)、prepareForDragOperation: (c@:@ BOOL)。
+  - 同时兼容 public.file-url (NSPasteboardTypeFileURL) 与 NSFilenamesPboardType，
+    拖入非文件对象时不显示错误 "+" 光标。
+  - 转发 mouseDown/mouseUp/mouseDragged/rightMouseDown/scrollWheel 给 superview
+    (TKContentView)，不再拦截输入框光标定位、双击全选、拖选与右键操作。
+  - 监听窗口/控件 <Configure> 事件同步 NSView frame，解决窗口缩放后拖放热区错位。
+  - 日志统一写入 ~/Library/Logs/VideoRemuxer/remux_drop.log 并支持轮转。
 """
 import ctypes
-import sys
-import os
-import tempfile
 import datetime
+import os
+import sys
+import tempfile
+
+try:
+    from remux_core import get_drop_log_path, rotate_log_if_needed
+except Exception:
+    def get_drop_log_path():
+        return os.path.join(tempfile.gettempdir(), "remux_drop.log")
+
+    def rotate_log_if_needed(path, max_bytes=5 * 1024 * 1024):
+        pass
 
 P = ctypes.c_void_p
 IDX = ctypes.c_size_t          # NSUInteger / NSDragOperation (64-bit)
 BOOL = ctypes.c_int8           # macOS 64-bit BOOL 实为 signed char（1 字节）
 
-_DROP_LOG = os.path.join(tempfile.gettempdir(), "remux_drop.log")
+
+class NSRect(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_double),
+        ("y", ctypes.c_double),
+        ("w", ctypes.c_double),
+        ("h", ctypes.c_double),
+    ]
 
 
 def _dlog(msg):
     try:
-        with open(_DROP_LOG, "a", encoding="utf-8") as f:
+        log_path = get_drop_log_path()
+        rotate_log_if_needed(log_path)
+        with open(log_path, "a", encoding="utf-8") as f:
             f.write("[%s] %s\n" % (
                 datetime.datetime.now().isoformat(timespec="milliseconds"), msg))
     except Exception:
@@ -44,6 +60,7 @@ _objc = None
 _MSGSEND_ADDR = None
 _msg_cache = {}                # (restype, argtypes) -> 独立 CFUNCTYPE 函数指针
 _filename_type_obj = None      # alloc/init 持有，永不释放（进程级）
+_file_url_type_obj = None      # public.file-url，alloc/init 持有
 
 _callbacks = {}     # token -> {"drop": fn, "click": fn}
 _views = {}         # token -> view id（防止 GC）
@@ -62,12 +79,21 @@ def _load():
                 mode=ctypes.RTLD_GLOBAL)
     ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit",
                 mode=ctypes.RTLD_GLOBAL)
-    objc.objc_getClass.argtypes = [ctypes.c_char_p]; objc.objc_getClass.restype = P
-    objc.sel_registerName.argtypes = [ctypes.c_char_p]; objc.sel_registerName.restype = P
-    objc.objc_allocateClassPair.argtypes = [P, ctypes.c_char_p, IDX]; objc.objc_allocateClassPair.restype = P
+    objc.objc_getClass.argtypes = [ctypes.c_char_p]
+    objc.objc_getClass.restype = P
+    objc.sel_registerName.argtypes = [ctypes.c_char_p]
+    objc.sel_registerName.restype = P
+    objc.objc_allocateClassPair.argtypes = [P, ctypes.c_char_p, IDX]
+    objc.objc_allocateClassPair.restype = P
     objc.objc_registerClassPair.argtypes = [P]
-    objc.class_addMethod.argtypes = [P, P, P, ctypes.c_char_p]; objc.class_addMethod.restype = ctypes.c_int
-    objc.class_addProtocol.argtypes = [P, P]; objc.class_addProtocol.restype = ctypes.c_int
+    objc.objc_registerClassPair.restype = None
+    objc.class_addMethod.argtypes = [P, P, P, ctypes.c_char_p]
+    objc.class_addMethod.restype = ctypes.c_int
+    objc.class_addProtocol.argtypes = [P, P]
+    objc.class_addProtocol.restype = ctypes.c_int
+    # 关键：Objective-C 运行时函数名为 objc_getProtocol，且必须声明 64 位返回指针
+    objc.objc_getProtocol.argtypes = [ctypes.c_char_p]
+    objc.objc_getProtocol.restype = P
     # 取 objc_msgSend 的原始地址；后续按签名构造独立函数指针，不碰这个全局对象
     objc.objc_msgSend.restype = P
     objc.objc_msgSend.argtypes = [P, P]
@@ -77,8 +103,7 @@ def _load():
 
 
 def _msg(restype, *argtypes):
-    """按 (返回类型, 参数类型...) 返回【独立】的 objc_msgSend 函数指针。
-    每个签名各自持有 restype/argtypes，互不干扰，避免重入时的竞态与栈破坏。"""
+    """按 (返回类型, 参数类型...) 返回【独立】的 objc_msgSend 函数指针。"""
     key = (restype, argtypes)
     fn = _msg_cache.get(key)
     if fn is None:
@@ -97,32 +122,44 @@ def _seln(name):
 
 
 def _send(obj, sel, *args):
-    """通用发送：所有参数按指针处理，返回指针。用于对象型参数/返回值。"""
+    """通用发送：所有参数按指针处理，返回指针。"""
     return _msg(P, *([P] * len(args)))(obj, sel, *args)
 
 
 def _send_count(obj, sel):
-    """无参消息，返回 NSUInteger（如 NSArray count）。"""
+    """无参消息，返回 NSUInteger。"""
     return _msg(IDX)(obj, sel)
 
 
+def _send_bool_p(obj, sel, arg):
+    """单对象参数，返回 BOOL。"""
+    return _msg(BOOL, P)(obj, sel, arg)
+
+
 def _send_cstr(obj, sel):
-    """无参消息，返回 const char*（如 NSString UTF8String）。"""
+    """无参消息，返回 const char*。"""
     return _msg(ctypes.c_char_p)(obj, sel)
 
 
+def _alloc_nsstring(utf8_bytes):
+    ns = _msg(P)(_cls("NSString"), _seln("alloc"))
+    ns = _msg(P, ctypes.c_char_p)(ns, _seln("initWithUTF8String:"), utf8_bytes)
+    _keep_alive.append(ns)
+    return ns
+
+
 def _filename_type():
-    """拖放类型字符串。用 alloc/init 持有，避免 autoreleased 对象被回收后成为野指针。"""
     global _filename_type_obj
     if _filename_type_obj is None:
-        _dlog("创建并持有 NSFilenamesPboardType 字符串")
-        ns = _msg(P)(_cls("NSString"), _seln("alloc"))
-        # alloc 返回对象；再发 initWithUTF8String:
-        ns = _msg(P, ctypes.c_char_p)(
-            ns, _seln("initWithUTF8String:"), b"NSFilenamesPboardType")
-        _filename_type_obj = ns
-        _keep_alive.append(ns)  # 进程级持有
+        _filename_type_obj = _alloc_nsstring(b"NSFilenamesPboardType")
     return _filename_type_obj
+
+
+def _file_url_type():
+    global _file_url_type_obj
+    if _file_url_type_obj is None:
+        _file_url_type_obj = _alloc_nsstring(b"public.file-url")
+    return _file_url_type_obj
 
 
 def _cb_for(view_ptr):
@@ -130,22 +167,71 @@ def _cb_for(view_ptr):
     return _callbacks.get(token) if token else None
 
 
+def _has_file_payload(sender):
+    """判断拖拽剪贴板是否包含文件/文件夹。"""
+    try:
+        pboard = _send(sender, _seln("draggingPasteboard"))
+        if not pboard:
+            return False
+        types = _send(pboard, _seln("types"))
+        if not types:
+            return False
+        contains = _seln("containsObject:")
+        if _send_bool_p(types, contains, _filename_type()):
+            return True
+        if _send_bool_p(types, contains, _file_url_type()):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _extract_dropped_path(sender):
+    """优先从 NSFilenamesPboardType 提取路径，回退到 public.file-url (NSURL)。"""
+    pboard = _send(sender, _seln("draggingPasteboard"))
+    if not pboard:
+        return None
+
+    # 1. NSFilenamesPboardType -> NSArray<NSString*>
+    arr = _msg(P, P)(pboard, _seln("propertyListForType:"), _filename_type())
+    if arr:
+        cnt = _send_count(arr, _seln("count"))
+        if cnt >= 1:
+            ns_path = _msg(P, IDX)(arr, _seln("objectAtIndex:"), 0)
+            if ns_path:
+                cpath = _send_cstr(ns_path, _seln("UTF8String"))
+                if cpath:
+                    return cpath.decode("utf-8", "replace")
+
+    # 2. public.file-url -> NSURL -> path
+    url_str = _msg(P, P)(pboard, _seln("stringForType:"), _file_url_type())
+    if url_str:
+        nsurl = _msg(P, P)(_cls("NSURL"), _seln("URLWithString:"), url_str)
+        if nsurl:
+            ns_path = _send(nsurl, _seln("path"))
+            if ns_path:
+                cpath = _send_cstr(ns_path, _seln("UTF8String"))
+                if cpath:
+                    return cpath.decode("utf-8", "replace")
+    return None
+
+
 # ---------- IMP 回调 ----------
-IMP_DRAG = ctypes.CFUNCTYPE(IDX, P, P, P)     # draggingEntered/Over/prepare -> NSDragOperation
-IMP_BOOL = ctypes.CFUNCTYPE(BOOL, P, P, P)    # performDragOperation -> BOOL(1字节)
-IMP_VOID = ctypes.CFUNCTYPE(None, P, P, P)    # mouseDown -> void
+IMP_DRAG = ctypes.CFUNCTYPE(IDX, P, P, P)     # draggingEntered/Updated -> NSDragOperation
+IMP_BOOL = ctypes.CFUNCTYPE(BOOL, P, P, P)    # prepare/performDragOperation -> BOOL(1字节)
+IMP_VOID = ctypes.CFUNCTYPE(None, P, P, P)    # mouse/scroll events -> void
 
 
 def _imp_entered(self_, cmd, sender):
-    return 1  # NSDragOperationCopy
+    return 1 if _has_file_payload(sender) else 0  # NSDragOperationCopy / None
 
 
-def _imp_over(self_, cmd, sender):
-    return 1
+def _imp_updated(self_, cmd, sender):
+    return 1 if _has_file_payload(sender) else 0
 
 
 def _imp_prepare(self_, cmd, sender):
-    return 1
+    return 1 if _has_file_payload(sender) else 0
 
 
 def _imp_perform(self_, cmd, sender):
@@ -155,29 +241,10 @@ def _imp_perform(self_, cmd, sender):
         if not cbs or not cbs.get("drop"):
             _dlog("无 drop 回调，返回 NO")
             return 0
-        pboard = _send(sender, _seln("draggingPasteboard"))
-        if not pboard:
-            _dlog("draggingPasteboard 为空")
+        path = _extract_dropped_path(sender)
+        if not path:
+            _dlog("未能从剪贴板提取文件路径")
             return 0
-        # propertyListForType: -> NSArray（参数 NSString*，返回对象）
-        arr = _msg(P, P)(pboard, _seln("propertyListForType:"), _filename_type())
-        if not arr:
-            _dlog("propertyListForType 为空")
-            return 0
-        cnt = _send_count(arr, _seln("count"))
-        _dlog("拖入项目数: %d" % cnt)
-        if cnt < 1:
-            return 0
-        # objectAtIndex: 参数是 NSUInteger（IDX），返回对象
-        ns_path = _msg(P, IDX)(arr, _seln("objectAtIndex:"), 0)
-        if not ns_path:
-            _dlog("objectAtIndex:0 为空")
-            return 0
-        cpath = _send_cstr(ns_path, _seln("UTF8String"))
-        if not cpath:
-            _dlog("UTF8String 为空")
-            return 0
-        path = cpath.decode("utf-8", "replace")
         _dlog("拖入路径: %s" % path)
         cbs["drop"](path)
         _dlog("drop 回调完成")
@@ -187,13 +254,20 @@ def _imp_perform(self_, cmd, sender):
         return 0
 
 
-def _imp_mousedown(self_, cmd, event):
-    try:
-        cbs = _cb_for(self_)
-        if cbs and cbs.get("click"):
-            cbs["click"]()
-    except Exception:
-        pass
+def _make_event_forwarder(sel_name, notify_click=False):
+    """将鼠标/滚轮事件转发给 superview (TKContentView)，避免遮挡输入框交互。"""
+    def _imp(self_, cmd, event):
+        try:
+            superview = _send(self_, _seln("superview"))
+            if superview:
+                _msg(None, P)(superview, _seln(sel_name), event)
+            if notify_click:
+                cbs = _cb_for(self_)
+                if cbs and cbs.get("click"):
+                    cbs["click"]()
+        except Exception:
+            pass
+    return _imp
 
 
 def _build_class():
@@ -201,7 +275,7 @@ def _build_class():
     if _class_ready:
         return _drop_class
     objc = _load()
-    name = b"RemuxDropView2"
+    name = b"RemuxDropView3"
     newcls = objc.objc_allocateClassPair(_cls("NSView"), name, 0)
     if not newcls:
         _drop_class = objc.objc_getClass(name)
@@ -211,27 +285,36 @@ def _build_class():
     # NSDragOperation 返回：编码 Q@:@（NSUInteger=64位 unsigned long long）
     for sel_name, fn in [
         ("draggingEntered:", _imp_entered),
-        ("draggingOver:", _imp_over),
-        ("prepareForDragOperation:", _imp_prepare),
+        ("draggingUpdated:", _imp_updated),
     ]:
         imp = IMP_DRAG(fn)
         objc.class_addMethod(newcls, _seln(sel_name), ctypes.cast(imp, P), b"Q@:@")
         _keep_alive.append(imp)
 
-    # performDragOperation: 返回 BOOL(1字节)，编码 c@:@
-    imp_perform = IMP_BOOL(_imp_perform)
-    objc.class_addMethod(newcls, _seln("performDragOperation:"),
-                         ctypes.cast(imp_perform, P), b"c@:@")
-    _keep_alive.append(imp_perform)
+    # prepareForDragOperation: 与 performDragOperation: 均返回 BOOL(1字节)，编码 c@:@
+    for sel_name, fn in [
+        ("prepareForDragOperation:", _imp_prepare),
+        ("performDragOperation:", _imp_perform),
+    ]:
+        imp = IMP_BOOL(fn)
+        objc.class_addMethod(newcls, _seln(sel_name), ctypes.cast(imp, P), b"c@:@")
+        _keep_alive.append(imp)
 
-    # mouseDown: 返回 void
-    imp_click = IMP_VOID(_imp_mousedown)
-    objc.class_addMethod(newcls, _seln("mouseDown:"),
-                         ctypes.cast(imp_click, P), b"v@:@")
-    _keep_alive.append(imp_click)
+    # 透传鼠标和滚轮事件给 TKContentView，保持 ttk.Entry 完整编辑能力
+    for sel_name, notify_click in [
+        ("mouseDown:", True),
+        ("mouseUp:", False),
+        ("mouseDragged:", False),
+        ("rightMouseDown:", False),
+        ("rightMouseUp:", False),
+        ("scrollWheel:", False),
+    ]:
+        imp = IMP_VOID(_make_event_forwarder(sel_name, notify_click=notify_click))
+        objc.class_addMethod(newcls, _seln(sel_name), ctypes.cast(imp, P), b"v@:@")
+        _keep_alive.append(imp)
 
     try:
-        proto = objc.protocol_getProtocol(b"NSDraggingDestination")
+        proto = objc.objc_getProtocol(b"NSDraggingDestination")
         if proto:
             objc.class_addProtocol(newcls, proto)
     except Exception:
@@ -243,8 +326,19 @@ def _build_class():
     return newcls
 
 
+def _compute_frame(root, widget):
+    """计算 Tk 控件相对于 NSWindow contentView 左下角的 NSRect。"""
+    rx = widget.winfo_rootx() - root.winfo_rootx()
+    ry = widget.winfo_rooty() - root.winfo_rooty()
+    w = max(1, widget.winfo_width())
+    h = max(1, widget.winfo_height())
+    win_h = max(1, root.winfo_height())
+    mac_y = win_h - ry - h
+    return NSRect(rx, mac_y, w, h)
+
+
 def enable_drop(root, widget, on_drop, on_click=None):
-    """让控件支持拖放文件夹/文件。on_drop(path) 与 on_click() 均为 Python 回调。"""
+    """让控件支持拖放文件夹/文件，并在窗口缩放时自动同步热区位置。"""
     if not _is_mac:
         return False
     try:
@@ -266,23 +360,14 @@ def enable_drop(root, widget, on_drop, on_click=None):
             _dlog("未找到 contentView")
             return False
 
-        # 相对 root 窗口的坐标（winfo_x/y 是相对父控件，必须用 root 坐标换算）
-        rx = widget.winfo_rootx() - root.winfo_rootx()
-        ry = widget.winfo_rooty() - root.winfo_rooty()
-        w, h = widget.winfo_width(), widget.winfo_height()
-        win_h = root.winfo_height()
-        mac_y = win_h - ry - h
-
-        NSRect = type("NSRect", (ctypes.Structure,), {
-            "_fields_": [("x", ctypes.c_double), ("y", ctypes.c_double),
-                         ("w", ctypes.c_double), ("h", ctypes.c_double)]
-        })
-        frame = NSRect(rx, mac_y, w, h)
-        # initWithFrame: 参数是 NSRect 结构体（按值传），返回对象
+        frame = _compute_frame(root, widget)
         inst = _msg(P, NSRect)(
             _send(cls, _seln("alloc")), _seln("initWithFrame:"), frame)
 
-        arr = _msg(P, P)(_cls("NSArray"), _seln("arrayWithObject:"), _filename_type())
+        # 注册两种拖拽类型（使用 NSMutableArray 避免可变参 ABI 风险）
+        arr = _send(_cls("NSMutableArray"), _seln("array"))
+        _msg(None, P)(arr, _seln("addObject:"), _filename_type())
+        _msg(None, P)(arr, _seln("addObject:"), _file_url_type())
         _msg(None, P)(inst, _seln("registerForDraggedTypes:"), arr)
         _msg(None, P)(content, _seln("addSubview:"), inst)
 
@@ -290,6 +375,30 @@ def enable_drop(root, widget, on_drop, on_click=None):
         _callbacks[token] = {"drop": on_drop, "click": on_click}
         _views[token] = inst
         _view_meta[int(inst)] = token
+
+        # 监听窗口与控件尺寸变化，保持拖放热区与输入框完全重合
+        pending = {"id": None}
+
+        def _sync_frame():
+            pending["id"] = None
+            try:
+                if not root.winfo_exists() or not widget.winfo_exists():
+                    return
+                new_frame = _compute_frame(root, widget)
+                _msg(None, NSRect)(inst, _seln("setFrame:"), new_frame)
+            except Exception:
+                pass
+
+        def _schedule_sync(_event=None):
+            if pending["id"] is None:
+                try:
+                    pending["id"] = root.after_idle(_sync_frame)
+                except Exception:
+                    pass
+
+        root.bind("<Configure>", _schedule_sync, add="+")
+        widget.bind("<Configure>", _schedule_sync, add="+")
+
         _dlog("enable_drop 成功, token=%s" % token)
         return True
     except Exception as e:
