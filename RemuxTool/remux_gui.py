@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频批量重封装工具 (Video Batch Remuxer)  v1.3.0
+视频批量重封装工具 (Video Batch Remuxer)  v1.3.1
 ================================================
 批量扫描文件夹下的视频文件，无损重封装（stream copy，不重新编码）到
 指定的容器格式（MOV / MP4 / MKV），可保留子目录层级。
@@ -1161,6 +1161,16 @@ class RemuxApp:
 
 def main():
     install_crash_hooks()
+    if sys.platform == "darwin" and getattr(tk, "TkVersion", 0) < 8.6:
+        msg = (
+            f"当前 Python 使用的 Tk 版本过旧（Tk {getattr(tk, 'TkVersion', '?')}），"
+            "在 macOS 上调用 tk.Tk() 会直接触发系统断言闪退。\n"
+            "请使用「启动工具.command」或改用带 Tk >= 8.6 的 Python（如 python.org / Homebrew Python）。"
+        )
+        print(msg, file=sys.stderr)
+        log_crash(msg)
+        sys.exit(1)
+
     ffmpeg, bundled = find_ffmpeg()
     root = tk.Tk()
     root.withdraw()

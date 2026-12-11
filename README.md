@@ -1,6 +1,6 @@
 # 04-Video Remux
 
-批量视频无损重封装工具（macOS），当前版本 **v1.3.0**。
+批量视频无损重封装工具（macOS），当前版本 **v1.3.1**。
 
 只拷贝音视频码流（`-c copy`），不重新编码；支持 MOV / MP4 / MKV 输出，扫描后可按格式和逐行勾选筛选文件，支持 macOS 原生文件夹拖放。
 
@@ -77,6 +77,7 @@ python3 -m unittest discover -s RemuxTool/tests -v
 
 ## 版本记录
 
+- **v1.3.1**：修复 `启动工具.command` 在 macOS 上优先命中系统自带 Python 3.9（Tk 8.5）导致启动闪退的问题；`remux_gui.py` 启动前校验 Tk 版本；`build.py` 增加 `.pyc` 编译与目标 Python 主次版本一致性校验。
 - **v1.3.0**：
   - 拆分核心模块 `remux_core.py` 并补充标准库 `unittest` 自动化测试套件。
   - 修复 `faulthandler` 文件句柄被回收导致 native 崩溃日志失效的问题；日志统一迁移至 `~/Library/Logs/VideoRemuxer/` 并支持大小轮转及菜单栏一键打开。

@@ -288,6 +288,13 @@ def build_app(args):
     app_bin = os.path.join(resources, "bin")
 
     print(f"构建 {os.path.basename(app_path)}  v{APP_VERSION} ({arch}, Python {pyver})...")
+    host_pyver = f"{sys.version_info.major}.{sys.version_info.minor}"
+    if not args.no_pyc and host_pyver != pyver:
+        raise SystemExit(
+            f"编译 .pyc 要求运行 build.py 的 Python 主次版本 ({host_pyver}) 与目标运行时 ({pyver}) 一致，"
+            f"否则打包后的 .app 会报 bad magic number。\n"
+            f"请使用 Python {pyver} 执行 build.py（如 {pybin} build.py ...），或传入 --no-pyc。"
+        )
     check_arch(pybin, arch, pybin_name)
     check_arch(ffmpeg_src, arch, "ffmpeg")
 
