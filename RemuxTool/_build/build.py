@@ -192,13 +192,14 @@ def write_c_launcher(macos_dir, pybin_name, entry_name, tcl_dir, tk_dir, arch):
         .replace("__PY_BIN__", pybin_name)
         .replace("__ENTRY__", entry_name)
     )
+    min_sys = "11.0" if arch == "arm64" else "10.15"
     launcher = os.path.join(macos_dir, "launcher")
     with tempfile.TemporaryDirectory(prefix="remux_launcher_") as td:
         cfile = os.path.join(td, "launcher.c")
         with open(cfile, "w", encoding="utf-8") as f:
             f.write(src)
         r = subprocess.run(
-            [clang, "-O2", "-arch", arch, cfile, "-o", launcher],
+            [clang, "-O2", "-arch", arch, f"-mmacosx-version-min={min_sys}", cfile, "-o", launcher],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         if r.returncode != 0:
