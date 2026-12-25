@@ -6,6 +6,6 @@
 ffmpeg
 ```
 
-工具启动时会优先使用 `RemuxTool/bin/ffmpeg`；若不存在，则会尝试系统 PATH 中的 ffmpeg。
+工具启动时会优先使用 `bin/ffmpeg`；若不存在，则会尝试系统 PATH 中的 ffmpeg。
 
 由于二进制体积较大，该文件未纳入 Git 版本库。

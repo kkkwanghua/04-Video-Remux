@@ -19,60 +19,58 @@
 ## 目录结构
 
 ```text
-04-Video Remux/
+04-Video-Remux/
 ├── README.md
 ├── .gitignore
-├── RemuxTool/
-│   ├── remux_gui.py          # 图形界面主程序
-│   ├── remux_core.py         # 核心业务逻辑（无 UI 依赖）
-│   ├── drop_target.py        # macOS 原生拖放（ctypes + AppKit）
-│   ├── 启动工具.command      # 源码方式启动
-│   ├── 使用说明.md
-│   ├── bin/
-│   │   └── README.md         # 放置 ffmpeg 的位置说明
-│   ├── tests/
-│   │   └── test_remux_core.py # 单元测试（纯标准库 unittest）
-│   └── _build/               # 统一 .app 构建脚本
-│       ├── build.py          # 统一构建脚本（x86_64 / arm64）
-│       ├── icon_gen.py       # .icns 图标生成器
-│       └── macho_arch.py     # Mach-O 架构校验工具
-└── 视频重封装工具*.app       # 构建产物，未纳入版本库
+├── remux_gui.py              # 图形界面主程序
+├── remux_core.py             # 核心业务逻辑（无 UI 依赖）
+├── drop_target.py            # macOS 原生拖放（ctypes + AppKit）
+├── 启动工具.command          # 源码方式启动
+├── build_app.sh              # 一键构建脚本
+├── bin/
+│   └── README.md             # 放置 ffmpeg 的位置说明
+├── docs/
+│   └── 使用说明.md
+├── scripts/                  # 统一 .app 构建脚本
+│   ├── build.py              # 统一构建脚本（x86_64 / arm64）
+│   ├── icon_gen.py           # .icns 图标生成器
+│   └── macho_arch.py         # Mach-O 架构校验工具
+├── tests/
+│   └── test_remux_core.py    # 单元测试（纯标准库 unittest）
+└── dist/                     # 构建产物（.app 与 .zip，未纳入版本库）
 ```
 
 ## 使用
 
 ### 使用已构建 .app
 
-构建产物 `视频重封装工具.app`（Intel）与 `视频重封装工具-arm64.app`（Apple Silicon）未提交到版本库，可在本地用 `RemuxTool/_build/build.py` 重建，或从发布包获取。
+构建产物 `dist/视频重封装工具-v1.3.1.app`（Intel）与 `dist/视频重封装工具-v1.3.1-arm64.app`（Apple Silicon）未提交到版本库，可在本地用 `build_app.sh` 或 `scripts/build.py` 重建，或从发布包获取。
 
 ### 源码方式
 
-1. 将 `ffmpeg` 可执行文件放到 `RemuxTool/bin/ffmpeg`（或确保系统 PATH 中已有 `ffmpeg`）。
-2. 双击 `RemuxTool/启动工具.command`，或用带 tkinter 的 Python 3.9+ 运行 `remux_gui.py`。
+1. 将 `ffmpeg` 可执行文件放到 `bin/ffmpeg`（或确保系统 PATH 中已有 `ffmpeg`）。
+2. 双击 `启动工具.command`，或用带 tkinter 的 Python 3.9+ 运行 `remux_gui.py`。
 3. 选择/拖入源目录、目标目录和输出格式，扫描后勾选文件，开始转换。
 
 ## 构建 .app
 
-使用统一的 `RemuxTool/_build/build.py` 构建 x86_64 或 arm64 自包含 `.app`（支持自动生成图标、Mach-O 架构校验、原生 Mach-O C 启动器、`.pyc` 打包与 ad-hoc 签名）：
+使用 `build_app.sh` 或 `scripts/build.py` 构建 x86_64 或 arm64 自包含 `.app`（支持自动生成图标、Mach-O 架构校验、原生 Mach-O C 启动器、`.pyc` 打包与 ad-hoc 签名，产物默认输出到 `dist/`）：
 
 ```bash
-# 构建 Apple Silicon (arm64) 版
-python3 RemuxTool/_build/build.py \
+# 快速构建当前架构版（自动探测带 Tk >= 8.6 的 Python）
+./build_app.sh --ffmpeg bin/ffmpeg
+
+# 手动指定架构与运行时
+python3 scripts/build.py \
   --arch arm64 \
   --python /path/to/python-arm64 \
   --ffmpeg /path/to/ffmpeg-arm64
-
-# 构建 Intel (x86_64) 版
-python3 RemuxTool/_build/build.py \
-  --arch x86_64 \
-  --python /path/to/python-x86_64 \
-  --ffmpeg RemuxTool/bin/ffmpeg
 ```
 
 ## 运行测试
 
 ```bash
-python3 -m unittest discover -s RemuxTool/tests -v
+python3 -m unittest discover -s tests -v
 ```
 
 ## 版本记录

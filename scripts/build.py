@@ -28,11 +28,10 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TOOL = os.path.dirname(HERE)
-WORKSPACE = os.path.dirname(TOOL)
+PROJECT_ROOT = os.path.dirname(HERE)
 
-if TOOL not in sys.path:
-    sys.path.insert(0, TOOL)
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
 from remux_core import APP_VERSION, detect_macho_arches
 
@@ -266,7 +265,7 @@ def build_app(args):
     if not pyroot_arg:
         raise SystemExit("请通过 --python 或环境变量 REMUX_PYROOT 指定目标架构 Python 根目录。")
 
-    ffmpeg_src = args.ffmpeg or os.environ.get("REMUX_FFMPEG") or os.path.join(TOOL, "bin", "ffmpeg")
+    ffmpeg_src = args.ffmpeg or os.environ.get("REMUX_FFMPEG") or os.path.join(PROJECT_ROOT, "bin", "ffmpeg")
     if not os.path.isfile(ffmpeg_src):
         raise SystemExit(f"未找到 ffmpeg：{ffmpeg_src}（可通过 --ffmpeg 或 REMUX_FFMPEG 指定）")
 
@@ -279,8 +278,9 @@ def build_app(args):
     if arch not in ("x86_64", "arm64"):
         raise SystemExit(f"无法确定目标架构（检测到 {detected_arches}），请显式指定 --arch x86_64|arm64")
 
-    default_app_name = f"{APP_NAME}-arm64.app" if arch == "arm64" else f"{APP_NAME}.app"
-    app_path = os.path.abspath(args.output or os.path.join(WORKSPACE, default_app_name))
+    default_app_name = f"{APP_NAME}-v{APP_VERSION}-arm64.app" if arch == "arm64" else f"{APP_NAME}-v{APP_VERSION}.app"
+    app_path = os.path.abspath(args.output or os.path.join(PROJECT_ROOT, "dist", default_app_name))
+    os.makedirs(os.path.dirname(app_path), exist_ok=True)
     contents = os.path.join(app_path, "Contents")
     macos = os.path.join(contents, "MacOS")
     resources = os.path.join(contents, "Resources")
@@ -320,7 +320,7 @@ def build_app(args):
     # 1. 打包应用模块（remux_gui / remux_core / drop_target）
     print("  [1/6] 打包应用代码 ...")
     for mod_name in APP_MODULES:
-        src_mod = os.path.join(TOOL, mod_name)
+        src_mod = os.path.join(PROJECT_ROOT, mod_name)
         if not os.path.isfile(src_mod):
             raise SystemExit(f"缺少核心源码文件：{src_mod}")
         if args.no_pyc:
@@ -424,7 +424,7 @@ def main():
     parser = argparse.ArgumentParser(description=f"构建 {APP_NAME} macOS .app")
     parser.add_argument("--arch", choices=("x86_64", "arm64"), help="目标架构（默认自动探测）")
     parser.add_argument("--python", help="目标架构 Python 根目录（或通过 REMUX_PYROOT 指定）")
-    parser.add_argument("--ffmpeg", help="目标架构 ffmpeg 路径（默认 RemuxTool/bin/ffmpeg）")
+    parser.add_argument("--ffmpeg", help="目标架构 ffmpeg 路径（默认 bin/ffmpeg）")
     parser.add_argument("--icns", help="自定义 .icns 图标路径（省略则自动生成）")
     parser.add_argument("--output", help="输出 .app 路径")
     parser.add_argument("--launcher", choices=("auto", "c", "shell"), default="auto",
